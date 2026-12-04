@@ -9,7 +9,7 @@ import {queueProviderHandoff,createCloudWorker,localCloudTime,verifiedCloudSourc
 
 const env={AD_CAPTURE_PROVIDER:'apify',APIFY_TOKEN:'synthetic-token',APIFY_MAX_RUN_USD:'0.10',APIFY_DAILY_BUDGET_USD:'1.00'};
 const directory=socialDirectory(HOME_INTERNET_SOURCES).filter(adLibrarySource);
-const verified=verifiedCloudSources(HOME_INTERNET_SOURCES);
+const verified=verifiedCloudSources(HOME_INTERNET_SOURCES).filter(x=>x.brand!=='Xrealnet');
 async function fixture(){
   const db=new PGlite();await db.exec(SCHEMA_SQL);
   for(const source of directory)await db.query("INSERT INTO ad_cloud_jobs(batch_key,brand,source_json,status,attempts,note) VALUES('old-browser',$1,$2::jsonb,'error',3,'Eski proxy hatası')",[source.brand,JSON.stringify(source)]);
@@ -134,5 +134,18 @@ test('worker handoff precedes daily scheduling and is restart-safe while provide
     assert.equal((await worker()).scan.status,'waiting_config');assert.equal(ticks,2);
     assert.equal((await db.query('SELECT count(*)::int n FROM ad_provider_runs')).rows[0].n,0);
     assert.equal((await db.query('SELECT count(*)::int n FROM ad_provider_budget')).rows[0].n,0);
+  }finally{await db.close();}
+});
+
+test('a finished daily source error gets one scoped recheck without changing the original run',async()=>{
+  const db=await fixture();
+  try{
+    const batch='daily-'+localCloudTime(new Date()).day;
+    const job=(await db.query("UPDATE ad_cloud_jobs SET batch_key=$1,status='partial' WHERE brand='Kıbrıs Online' RETURNING id",[batch])).rows[0];
+    await db.query("INSERT INTO ad_provider_runs(job_id,state,last_error,max_run_usd,finished_at) VALUES($1,'partial','PROVIDER_SOURCE_ERROR',0.10,NOW())",[job.id]);
+    await handoff(db);
+    await handoff(db);
+    const rows=(await db.query("SELECT status FROM ad_cloud_jobs WHERE brand='Kıbrıs Online' ORDER BY id")).rows;
+    assert.deepEqual(rows,[{status:'partial'},{status:'queued'}]);
   }finally{await db.close();}
 });

@@ -1,7 +1,7 @@
 (()=>{
 const coreLabels={home:'Ev İnterneti',gsm:'GSM Paketleri',mnp:'MNP / Numara Taşıma',review:'Diğer / Belirsiz'};
 const state={data:null,view:'active',category:'home',brand:'all',loading:null,loaded:0,views:new Map(),requests:new Map(),generation:0};
-const archiveReasons={inactive:'Son kontrolde pasif',unverified:'Aktifliği doğrulanmadı',outdated:'Güncel aktiflik doğrulaması yok',superseded:'Daha yeni görsel kaydı var'};
+const archiveReasons={inactive:'Son kontrolde pasif',not_seen:'Son taramada doğrulanmadı',unverified:'Aktifliği doğrulanmadı',outdated:'Güncel aktiflik doğrulaması yok',superseded:'Daha yeni görsel kaydı var'};
 const isAdmin=()=>Boolean(window.MarketPulseAccess?.isAdmin());
 const accessReady=()=>Promise.resolve(window.MarketPulseAccess?.ready).catch(()=>null);
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -25,8 +25,12 @@ function categoryEntries(labels=categoryLabels()){
 }
 function selectableCategory(category){return categoryEntries().some(([key])=>key===category)}
 function categoryLabel(row,labels){return labels[row.category]||categoryName(row.category_label)||coreLabels.review}
-const coverageReasonLabels={limit_reached:'Sağlayıcı sınırına ulaşıldı',supplier_incomplete:'Sağlayıcı sonuçların eksik olduğunu bildirdi',dataset_incomplete:'Veri aktarımı tamamlanmadı',rejected_rows:'Doğrulanamayan kayıtlar var',media_pending:'Görsel aktarımı sürüyor',media_missing:'Eksik veya indirilemeyen görseller var',expected_count_missing:'Sağlayıcı toplam reklam sayısını bildirmedi',count_mismatch:'Bildirilen toplam ile alınan reklam sayısı farklı',supplier_confirmation_missing:'Sağlayıcı tam kapsam onayı vermedi'};
-function providerCounters(run){return '<p data-av-provider-counts>Bulunan reklam: '+count(run.ads)+' • Keşfedilen görsel / varyant: '+count(run.assets)+' • Kaydedilen: '+count(run.captured)+' • Bekleyen: '+count(run.pending)+' • Medyası eksik: '+count(run.missing)+' • İndirme hatası: '+count(run.errors)+'</p><p>'+esc(run.coverage_complete===true?'Sağlayıcı kapsamı tam olarak doğruladı.':run.limit_reached?'Sağlayıcı sınırına ulaşıldı; kapsam kısmi.':(run.coverage_reasons||[]).map(r=>coverageReasonLabels[r]).filter(Boolean).join(' • ')||'Kapsamın tam olduğu doğrulanmadı; sıfır sonuç reklam olmadığı anlamına gelmez.')+'</p>'}
+const coverageReasonLabels={limit_reached:'Sağlayıcı sınırına ulaşıldı',supplier_incomplete:'Sağlayıcı sonuçların eksik olduğunu bildirdi',dataset_incomplete:'Veri aktarımı tamamlanmadı',rejected_rows:'Doğrulanamayan kayıtlar var',media_pending:'Görsel aktarımı sürüyor',media_missing:'Eksik veya indirilemeyen görseller var',source_count_pending:'Kaynağın toplam reklam sayısı doğrulanıyor',source_count_start_unknown:'Sayı kontrolünün başlatıldığı doğrulanamadı',source_count_failed:'Kaynağın toplam reklam sayısı doğrulanamadı',expected_count_missing:'Sağlayıcı toplam reklam sayısını bildirmedi',count_mismatch:'Bildirilen toplam ile alınan reklam sayısı farklı',supplier_confirmation_missing:'Sağlayıcı tam kapsam onayı vermedi'};
+function providerCounters(run){
+  const match=run.list_matches_latest_scan===true && run.coverage_complete===true?'Güncel listedeki reklam kimlikleri son tam taramayla birebir eşleşiyor.':
+    run.list_matches_latest_scan===false?'Güncel liste ile son tam taramadaki reklam kimlikleri farklı.':'Güncel liste ile son taramanın birebir eşleşmesi henüz doğrulanmadı.';
+  return '<p data-av-provider-counts>Bulunan reklam: '+count(run.ads)+' • Keşfedilen görsel / varyant: '+count(run.assets)+' • Kaydedilen: '+count(run.captured)+' • Bekleyen: '+count(run.pending)+' • Medyası eksik: '+count(run.missing)+' • İndirme hatası: '+count(run.errors)+'</p><p>'+esc(run.coverage_complete===true?'Sağlayıcı kapsamı tam olarak doğruladı.':run.limit_reached?'Sağlayıcı sınırına ulaşıldı; kapsam kısmi.':(run.coverage_reasons||[]).map(r=>coverageReasonLabels[r]).filter(Boolean).join(' • ')||'Kapsamın tam olduğu doğrulanmadı; sıfır sonuç reklam olmadığı anlamına gelmez.')+'</p><p>'+match+'</p>';
+}
 function safeLink(url){try{const u=new URL(url);return u.protocol==='https:'&&!u.username&&!u.password&&['facebook.com','www.facebook.com','instagram.com','www.instagram.com'].includes(u.hostname)?u.href:'#'}catch{return '#'}}
 function imageUrl(hash){return /^[a-f0-9]{64}$/.test(hash||'')?'/api/ad-visuals/evidence/'+hash+'.jpg':''}
 function captureBrand(brand,data=state.data){

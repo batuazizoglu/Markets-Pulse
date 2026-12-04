@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {PGlite} from '@electric-sql/pglite';
 import {SCHEMA_SQL} from '../src/schema.js';
 import {HOME_INTERNET_SOURCES} from '../src/home-internet.js';
-import {queueCloudReview,persistCloudCapture} from '../src/ad-cloud.js';
+import {localCloudTime,queueCloudReview,persistCloudCapture} from '../src/ad-cloud.js';
 import {runProviderTick,getProviderStatus} from '../src/ad-provider-worker.js';
 import {recordAdStatus} from '../src/ad-live.js';
 
@@ -24,6 +24,8 @@ async function fixture(overrides={}) {
     startProviderRun:async()=>{starts++;return {id:'run12345',status:'RUNNING',defaultDatasetId:'dataset12345',usageTotalUsd:0};},
     getProviderRun:async()=>{polls++;return {id:'run12345',status:'SUCCEEDED',defaultDatasetId:'dataset12345',usageTotalUsd:0.01};},
     findProviderRun:async()=>null,
+    startProviderCountRun:async()=>{throw err('PROVIDER_COUNT_UNAVAILABLE');},
+    readProviderSourceCount:async()=>null,
     getProviderItems:async(id,{offset})=>({items:offset?[]:[rawAd()],total:1,offset,count:offset?0:1}),
     fetchProviderImage:async()=>{fetches++;return {bytes:jpeg,mime:'image/jpeg'};},
     ...overrides
@@ -38,6 +40,29 @@ async function fixture(overrides={}) {
 }
 async function toImport(f) {assert.equal((await f.tick()).status,'running');f.advance(15000);assert.equal((await f.tick()).status,'importing');}
 async function toDownload(f) {await toImport(f);assert.equal((await f.tick()).status,'downloading');}
+
+test('excluded Xrealnet jobs stay in history without reconciliation, capture or a spend reservation',async()=>{
+  let reconciles=0;
+  const f=await fixture({findProviderRun:async()=>{reconciles++;return null}});
+  try{
+    const source={brand:'Xrealnet',page_id:'391015854865659'};
+    const insert=async(batch,status)=>(await f.db.query(
+      'INSERT INTO ad_cloud_jobs(batch_key,brand,source_json,status) VALUES($1,$2,$3,$4) RETURNING id',
+      [batch,source.brand,source,status])).rows[0].id;
+    const id=await insert('old-ambiguous','blocked');
+    await f.db.query("INSERT INTO ad_provider_runs(job_id,state,max_run_usd,next_poll_at) VALUES($1,'start_unknown',0.10,NOW()-INTERVAL '1 day')",[id]);
+    await insert('old-queued','queued');
+    await f.db.query("UPDATE ad_cloud_jobs SET status='error' WHERE brand='Telsim'");
+    assert.equal((await f.tick()).status,'idle');
+    assert.equal(reconciles,0);
+    assert.equal(f.stats().starts,0);
+    const status=await getProviderStatus(f.db,{env});
+    assert.equal(status.starts_today,0);
+    assert.ok(!status.runs.some(run=>run.brand==='Xrealnet'));
+    assert.equal((await f.run()).state,'start_unknown');
+    assert.equal((await f.db.query("SELECT COUNT(*)::int n FROM ad_cloud_jobs WHERE brand='Xrealnet'")).rows[0].n,2);
+  }finally{await f.db.close()}
+});
 
 test('only a complete active-ad provider result retires ads absent from its result',async()=>{
   for(const complete of [true,false]){
@@ -110,6 +135,44 @@ test('a persisted creation fence is never automatically repeated after process i
     await f.tick();await f.db.query("UPDATE ad_provider_runs SET state='creating',run_id=NULL,dataset_id=NULL");
     assert.equal((await f.tick()).status,'start_unknown');assert.equal(f.stats().starts,1);
   } finally {await f.db.close();}
+});
+
+test('an old ambiguous Broadmax start does not consume the next independent daily check',async()=>{
+  const f=await fixture();
+  try{
+    const today=new Date(),old=new Date(+today-32*86400000);
+    const source=(await f.db.query("SELECT source_json FROM ad_cloud_jobs WHERE brand='Broadmax'")).rows[0].source_json;
+    await f.db.query("UPDATE ad_cloud_jobs SET status='error'");
+    const original=(await f.db.query(`INSERT INTO ad_cloud_jobs(batch_key,brand,source_json,status,created_at,attempts)
+      VALUES('old-ambiguous','Broadmax',$1,'blocked',$2,1) RETURNING id`,[source,old])).rows[0];
+    await f.db.query(`INSERT INTO ad_provider_runs(job_id,state,max_run_usd,created_at,updated_at,next_poll_at,last_error)
+      VALUES($1,'start_unknown',0.1,$2,$2,$3,'PROVIDER_UNAVAILABLE')`,[original.id,old,new Date(+today+3600000)]);
+    await f.db.query(`INSERT INTO ad_cloud_jobs(batch_key,brand,source_json,created_at)
+      VALUES('daily-old-ticket','Broadmax',$1,$2)`,[source,old]);
+    await f.db.query("UPDATE ad_cloud_control SET scheduled_day=$1",[localCloudTime(today).day]);
+    const daily=await queueCloudReview(f.db,HOME_INTERNET_SOURCES,{now:today,env});
+    assert.equal(daily.queued,1);
+    await f.db.query("UPDATE ad_cloud_jobs SET status='error' WHERE brand<>'Broadmax'");
+    f.advance(60000); // The worker observes jobs after their database available_at.
+    assert.equal((await f.tick()).status,'idle');
+    assert.equal(f.stats().starts,0);
+    await f.db.query('UPDATE ad_provider_runs SET next_poll_at=$1 WHERE job_id=$2',[today,original.id]);
+    f.client.findProviderRun=async()=>{throw err('PROVIDER_MATCH_CONFLICT');};
+    assert.equal((await f.tick()).reason,'PROVIDER_MATCH_CONFLICT');
+    assert.equal((await f.tick()).status,'idle');
+    await f.db.query('UPDATE ad_provider_runs SET next_poll_at=$1 WHERE job_id=$2',[today,original.id]);
+    f.client.findProviderRun=async()=>null;
+    assert.equal((await f.tick()).reason,'PROVIDER_MATCH_UNCONFIRMED');
+    assert.ok((await f.db.query('SELECT reconciled_at FROM ad_provider_runs WHERE job_id=$1',[original.id])).rows[0].reconciled_at);
+    const fresh=await f.tick();
+    assert.equal(fresh.status,'running');
+    assert.equal((await f.db.query('SELECT batch_key FROM ad_cloud_jobs WHERE id=$1',[fresh.job_id])).rows[0].batch_key,daily.batch_key);
+    assert.equal((await f.db.query("SELECT status FROM ad_cloud_jobs WHERE batch_key='daily-old-ticket'")).rows[0].status,'skipped');
+    assert.equal((await f.db.query('SELECT state FROM ad_provider_runs WHERE job_id=$1',[original.id])).rows[0].state,'start_unknown');
+    assert.equal((await f.tick()).status,'waiting_provider');
+    assert.equal(f.stats().starts,1);
+    assert.equal((await queueCloudReview(f.db,HOME_INTERNET_SOURCES,{now:today,env})).queued,0);
+  }finally{await f.db.close();}
 });
 
 test('read-only reconciliation resumes a known old run without another start, spend or fresh observation',async()=>{
@@ -269,6 +332,175 @@ test('an individual complete flag without the source ad count remains partial',a
     assert.equal((await f.run()).expected_ads,null);assert.equal((await f.run()).coverage_complete,false);
     assert.equal((await getProviderStatus(f.db,{env})).runs[0].coverage_complete,false);
   } finally {await f.db.close();}
+});
+
+test('scoped final summary accepts an exact total or explicit coverage across pages and rejects lower bounds',async()=>{
+  const pageID='164143610515';
+  for(const [summary,expected] of [[{pageID,expected_ads:1},1],[{pageID,coverage_complete:true},1],
+    [{pageID,totalCount:1,isResultComplete:true,totalCountIsMinimum:true},null],
+    [{pageID,expected_ads:1,totalCount:2,coverage_complete:true},null],[{coverage_complete:true},null]]){
+    const f=await fixture({getProviderItems:async(id,{offset})=>offset===0?{items:[summary],offset,count:1,total:3}:
+      {items:[rawAd(),rawAd()],offset,count:2,total:3}});
+    try{
+      await toImport(f);await f.tick();await f.tick();
+      const final=await f.tick();assert.equal(final.status,expected===null?'partial':'complete');
+      assert.equal(final.expected_ads,expected);assert.equal(final.ads,1);
+    }finally{await f.db.close();}
+  }
+});
+
+test('latest scan equality compares all distinct published active IDs and stays unknown for partial, stale or newer queued checks',async()=>{
+  const f=await fixture({getProviderItems:async()=>({items:[{...rawAd(),totalCount:1,isResultComplete:true}],total:1,offset:0,count:1})});
+  try{
+    await toDownload(f);await f.tick();
+    const page='164143610515',now=f.options.now(),run=await f.run();
+    const match=async(at=now)=>(await getProviderStatus(f.db,{env,now:at})).runs[0].list_matches_latest_scan;
+    assert.equal(await match(),false); // Captured media is still waiting for publication.
+    const publish=async(ad_id,variant)=>f.db.query(`INSERT INTO ad_visual_items(ad_key,brand,category,first_seen_at,observed_at,meaning_hash,analysis_json)
+      VALUES($1,'Telsim','gsm',$2,$2,'seed',$3)`,[[page,ad_id,variant].join(':'),now,{page_id:page,ad_id,ad_status:'active'}]);
+    await publish('888888','1');assert.equal(await match(),false); // Same count, different ID.
+    await f.db.query('DELETE FROM ad_visual_items');
+    await publish('999999','1');await publish('999999','2');assert.equal(await match(),true);
+    assert.equal(await match(new Date(+now+31*3600000)),null);
+    await f.db.query("UPDATE ad_provider_runs SET state='partial',coverage_complete=FALSE WHERE job_id=$1",[run.job_id]);
+    assert.equal(await match(),null);
+    await f.db.query("UPDATE ad_provider_runs SET state='complete',coverage_complete=TRUE WHERE job_id=$1",[run.job_id]);
+    await f.db.query("INSERT INTO ad_cloud_jobs(batch_key,brand,source_json,created_at) VALUES('next','Telsim',$1,$2)",[{page_id:page},now]);
+    assert.equal(await match(),null);
+  }finally{await f.db.close();}
+});
+
+test('a capped independent count can confirm a positive scan only when distinct ad IDs match',async()=>{
+  for(const expected of [1,2,null]){
+    const caps=[];
+    const f=await fixture({
+      startProviderRun:async(_,options)=>{caps.push(options.maxUsd);return {id:'run12345',status:'RUNNING',defaultDatasetId:'dataset12345'};},
+      startProviderCountRun:async(source,options)=>{assert.equal(source.page_id,'164143610515');caps.push(options.maxUsd);return {id:'count12345',status:'RUNNING',defaultDatasetId:'countData123',usageTotalUsd:0};},
+      getProviderRun:async id=>({id,status:'SUCCEEDED',defaultDatasetId:id==='count12345'?'countData123':'dataset12345',usageTotalUsd:0.001}),
+      readProviderSourceCount:async()=>expected,
+      getProviderItems:async()=>({items:[rawAd('999999',4),rawAd('999999',4)],count:2,offset:0,total:2})
+    });
+    try{
+      await toDownload(f);
+      assert.equal((await f.tick()).status,'verifying_count');f.advance(15000);
+      assert.equal((await f.tick()).count_state,'importing');
+      const checked=await f.tick();
+      assert.equal((await f.run()).state,'downloading');
+      if(checked.status==='verifying_count')assert.equal((await f.tick()).status,'downloading');
+      else assert.equal(checked.status,'downloading');
+      const last=await f.tick();
+      assert.equal(last.status,expected===1?'complete':'partial');
+      assert.equal(last.ads,1);assert.equal(last.assets,4);
+      assert.deepEqual(caps,[0.08,0.02]);
+      const budget=(await f.db.query('SELECT * FROM ad_provider_budget')).rows[0];
+      assert.equal(Number(budget.reserved_usd),0.10);assert.equal(budget.starts,2);
+    }finally{await f.db.close();}
+  }
+});
+
+test('a crash after reserving a count, or an explicitly incomplete source, cannot issue a count POST',async()=>{
+  let calls=0;
+  const f=await fixture({startProviderCountRun:async()=>{calls++;return {id:'count12345',status:'RUNNING'};}});
+  try{
+    await toDownload(f);
+    await f.db.query('UPDATE ad_provider_runs SET count_attempted=TRUE');
+    assert.equal((await f.tick()).status,'partial');
+    assert.equal((await f.run()).count_state,'start_unknown');
+    await f.db.query("UPDATE ad_provider_runs SET state='downloading',count_attempted=FALSE,count_state=NULL,coverage_denied=TRUE");
+    assert.equal((await f.tick()).status,'partial');
+    assert.equal((await f.run()).count_attempted,false);
+    assert.equal(calls,0);
+  }finally{await f.db.close();}
+});
+
+test('an accepted count run resumes across restarts and transient dataset errors without another POST',async()=>{
+  let starts=0,reads=0;
+  const f=await fixture({
+    startProviderCountRun:async()=>{starts++;return {id:'count12345',status:'RUNNING',defaultDatasetId:'countData123',usageTotalUsd:0};},
+    getProviderRun:async id=>({id,status:'SUCCEEDED',defaultDatasetId:id==='count12345'?'countData123':'dataset12345',usageTotalUsd:0.001}),
+    readProviderSourceCount:async(source,run)=>{
+      assert.equal(run.id,'count12345');assert.equal(run.defaultDatasetId,'countData123');
+      if(++reads===1)throw err('PROVIDER_CONNECTION_FAILED');
+      return 1;
+    }
+  });
+  try{
+    await recordAdStatus(f.db,{page_id:'164143610515',ad_id:'888888',ad_status:'active',observed_at:new Date(Date.now()-3600000)});
+    await toDownload(f);
+    assert.equal((await f.tick()).status,'verifying_count');
+    assert.equal((await f.run()).count_run_id,'count12345');
+    assert.equal((await f.run()).state,'downloading');
+    f.advance(15000);
+    assert.equal((await runProviderTick(f.db,HOME_INTERNET_SOURCES,{...f.options,client:{...f.client,
+      startProviderCountRun:async()=>{throw Error('must not repeat accepted count POST');}}})).count_state,'importing');
+    assert.equal((await f.tick()).status,'verifying_count');
+    assert.equal((await f.run()).count_poll_attempts,1);
+    assert.equal((await f.tick()).status,'waiting_provider');assert.equal(reads,1);
+    assert.equal((await f.db.query("SELECT ad_status FROM ad_live_status WHERE ad_id='888888'")).rows[0].ad_status,'active');
+    f.advance(60000);assert.equal((await f.tick()).count_state,'complete');
+    assert.equal((await f.run()).state,'downloading');
+    assert.equal((await f.tick()).status,'complete');assert.equal(starts,1);assert.equal(reads,2);
+    assert.equal((await f.db.query("SELECT ad_status FROM ad_live_status WHERE ad_id='888888'")).rows[0].ad_status,'inactive');
+    const budget=(await f.db.query('SELECT * FROM ad_provider_budget')).rows[0];
+    assert.equal(Number(budget.reserved_usd),0.10);assert.equal(budget.starts,2);
+  }finally{await f.db.close();}
+});
+
+test('count caps, missing usage, failed runs and ambiguous starts fail closed without retiring absent ads',async()=>{
+  for(const scenario of ['cap','usage_missing','failed','ambiguous']){
+    let starts=0,reads=0;
+    const f=await fixture({
+      startProviderCountRun:async()=>{starts++;if(scenario==='ambiguous')throw err('PROVIDER_TIMEOUT',{ambiguous:true});return {id:'count12345',status:'RUNNING',defaultDatasetId:'countData123',usageTotalUsd:0};},
+      getProviderRun:async id=>({id,status:id==='count12345'&&scenario==='failed'?'TIMED-OUT':'SUCCEEDED',
+        defaultDatasetId:id==='count12345'?'countData123':'dataset12345',usageTotalUsd:id!=='count12345'?0.001:scenario==='cap'?0.02:scenario==='usage_missing'?null:0.001}),
+      readProviderSourceCount:async()=>{reads++;return 1;}
+    });
+    try{
+      await recordAdStatus(f.db,{page_id:'164143610515',ad_id:'888888',ad_status:'active',observed_at:new Date(Date.now()-3600000)});
+      await toDownload(f);let result=await f.tick();
+      if(scenario!=='ambiguous'){assert.equal(result.status,'verifying_count');f.advance(15000);result=await f.tick();}
+      assert.equal(result.status,'partial');assert.equal((await f.run()).coverage_complete,false);
+      assert.equal((await f.run()).count_state,scenario==='ambiguous'?'start_unknown':'error');
+      assert.equal((await f.db.query("SELECT ad_status FROM ad_live_status WHERE ad_id='888888'")).rows[0].ad_status,'active');
+      await f.tick();assert.equal(starts,1);assert.equal(reads,0);
+    }finally{await f.db.close();}
+  }
+});
+
+test('count reads stop after bounded failures and a long Retry-After expires locally without an early retry',async()=>{
+  for(const rateLimited of [false,true]){
+    let reads=0;
+    const f=await fixture({
+      startProviderCountRun:async()=>({id:'count12345',status:'RUNNING',defaultDatasetId:'countData123',usageTotalUsd:0}),
+      getProviderRun:async id=>{
+        if(id!=='count12345')return {id,status:'SUCCEEDED',defaultDatasetId:'dataset12345',usageTotalUsd:0.001};
+        reads++;throw rateLimited?err('PROVIDER_RATE_LIMITED',{http_status:429,retry_after_ms:172800000}):err('PROVIDER_CONNECTION_FAILED');
+      }
+    });
+    try{
+      await toDownload(f);await f.tick();f.advance(15000);await f.tick();
+      assert.equal(reads,1);assert.equal((await f.run()).state,'downloading');
+      if(rateLimited){f.advance(2*3600000+1);assert.equal((await f.tick()).status,'partial');assert.equal(reads,1);assert.equal((await f.run()).count_last_error,'PROVIDER_COUNT_TIMEOUT');}
+      else {f.advance(60000);await f.tick();f.advance(120000);assert.equal((await f.tick()).status,'partial');assert.equal(reads,3);}
+    }finally{await f.db.close();}
+  }
+});
+
+test('detail and count starts share the configured timezone budget day and remain in one reservation',async()=>{
+  const f=await fixture({startProviderCountRun:async()=>({id:'count12345',status:'RUNNING',defaultDatasetId:'countData123',usageTotalUsd:0})});
+  try{
+    await f.db.query("UPDATE ad_lifecycle_policy SET timezone='UTC' WHERE id=1");
+    const today=new Date();let clock=Date.UTC(today.getUTCFullYear(),today.getUTCMonth(),today.getUTCDate()+1,23,30);
+    f.options.now=()=>new Date(clock);
+    assert.equal((await f.tick()).status,'running');clock+=15000;
+    assert.equal((await f.tick()).status,'importing');assert.equal((await f.tick()).status,'downloading');
+    assert.equal((await f.tick()).status,'verifying_count');
+    const expected=new Date(clock).toISOString().slice(0,10),run=await f.run();
+    assert.equal(run.budget_day,expected);
+    const budget=(await f.db.query('SELECT * FROM ad_provider_budget')).rows[0];
+    assert.equal(budget.day,expected);assert.equal(budget.starts,2);assert.equal(Number(budget.reserved_usd),0.1);
+    assert.equal((await getProviderStatus(f.db,{env,now:new Date(clock)})).starts_today,2);
+  }finally{await f.db.close();}
 });
 
 test('failed provider runs still import their available partial dataset and preserve video previews',async()=>{

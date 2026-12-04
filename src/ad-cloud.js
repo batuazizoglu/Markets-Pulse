@@ -1,5 +1,6 @@
 import {randomUUID,createHash} from 'node:crypto';
-import {getCloudSourceCoverage} from './ad-source-coverage.js';
+import {getCloudSourceCoverage,getMonitoredAdSources} from './ad-source-coverage.js';
+import {adScanAudit} from './ad-scan-audit.js';
 import {AD_LIFECYCLE_DEFAULTS,getAdLifecyclePolicy,liveAdWindow,recordAdStatus,retireMissingAds} from './ad-live.js';
 import {socialDirectory,verifiedFixedIspPageId} from './isp-registry.js';
 import {captureCloudAds,adLibrarySource} from './ad-cloud-capture.js';
@@ -43,7 +44,7 @@ async function assertLease(db,owner){
   if(r.rows[0]?.lease_owner!==owner||+new Date(r.rows[0]?.lease_until)<=Date.now())throw new Error('CLOUD_LEASE_LOST');
 }
 export async function queueNewCloudSources(pool,sources,owner){
-  const directory=socialDirectory(sources),verified=verifiedCloudSources(sources);
+  const directory=socialDirectory(sources);
   return transaction(pool,async db=>{
     await assertLease(db,owner);
     // Refresh old keyword shortcuts without changing brand identities, evidence,
@@ -56,6 +57,7 @@ export async function queueNewCloudSources(pool,sources,owner){
       [source.brand,JSON.stringify(patch),source.ad_library_url,source.ad_library_search_name]);
     }
     const added=[];
+    const verified=await getMonitoredAdSources(db,verifiedCloudSources(sources));
     for(const source of verified){
       // Historical unverified jobs do not mean this numeric page has been scanned.
       const seen=await db.query("SELECT id FROM ad_cloud_jobs WHERE source_json->>'page_id'=$1 AND status<>'imported' LIMIT 1",[source.page_id]);
@@ -68,9 +70,11 @@ export async function queueNewCloudSources(pool,sources,owner){
 }
 export async function queueProviderHandoff(pool,sources,owner,{env=process.env,now=new Date()}={}){
   if(providerConfig(env).mode!=='apify')return {recovered:0,queued:0,brands:[]};
-  const verified=verifiedCloudSources(sources),day=localCloudTime(now).day;
   return transaction(pool,async db=>{
     await assertLease(db,owner);
+    const verified=await getMonitoredAdSources(db,verifiedCloudSources(sources));
+    const policy=await getAdLifecyclePolicy(db);
+    const day=localCloudTime(now,policy.timezone).day;
     // The acquired worker lease proves these unowned browser captures were interrupted.
     // Provider creation fences, accepted runs, captured evidence and spend reservations stay intact.
     const recovered=await db.query(`UPDATE ad_cloud_jobs SET status=CASE WHEN attempts>=3 THEN 'error' ELSE 'retry' END,
@@ -82,12 +86,14 @@ export async function queueProviderHandoff(pool,sources,owner,{env=process.env,n
       // Accepted or ambiguous provider starts must never be duplicated. A credential
       // rejection before a supplier run exists is different: after key rotation it is
       // safe to create one durable, day-scoped recovery job without mutating history.
-      const history=(await db.query(`SELECT p.state,p.run_id,p.last_error FROM ad_provider_runs p
+      const history=(await db.query(`SELECT p.state,p.run_id,p.last_error,p.finished_at,j.batch_key FROM ad_provider_runs p
         JOIN ad_cloud_jobs j ON j.id=p.job_id WHERE j.source_json->>'page_id'=$1
         ORDER BY p.created_at DESC,p.job_id DESC LIMIT 1`,[source.page_id])).rows[0];
       const credentialRetry=history && history.state==='error' && !history.run_id &&
         ['PROVIDER_AUTH_FAILED','PROVIDER_ACCESS_DENIED'].includes(history.last_error);
-      if(history&&!credentialRetry)continue;
+      const sourceRetry=history?.state==='partial' && history.finished_at &&
+        history.last_error==='PROVIDER_SOURCE_ERROR' && history.batch_key==='daily-'+day;
+      if(history&&!credentialRetry&&!sourceRetry)continue;
       // A future retry remains the source's existing queue entry; never shorten its wait.
       const queued=await db.query(`SELECT id FROM ad_cloud_jobs WHERE source_json->>'page_id'=$1
         AND status IN ('queued','retry') AND attempts<3 LIMIT 1`,[source.page_id]);
@@ -95,8 +101,9 @@ export async function queueProviderHandoff(pool,sources,owner,{env=process.env,n
       const result=await db.query(`INSERT INTO ad_cloud_jobs(batch_key,brand,source_json,note)
         VALUES($1,$2,$3::jsonb,$4)
         ON CONFLICT(batch_key,brand) DO NOTHING RETURNING id`,[
-        credentialRetry?'provider-credential-recovery-'+day+'-'+source.page_id:'provider-source-'+source.page_id,
-        source.brand,JSON.stringify(source),credentialRetry
+        sourceRetry?'provider-source-recheck-'+day+'-'+source.page_id:
+          credentialRetry?'provider-credential-recovery-'+day+'-'+source.page_id:'provider-source-'+source.page_id,
+        source.brand,JSON.stringify(source),sourceRetry?'Günlük kontrolde sağlayıcı kaynak hatası bildirdi; kaynak yeniden kontrol edilecek.':credentialRetry
           ?'Sağlayıcı anahtarı yenilendi; ücretli çalışma başlamadan reddedilen aktarım yeniden kuyruğa alındı.'
           :'Doğrulanmış reklam sayfası ilk sağlayıcı aktarımı için kuyruğa alındı.'
       ]);
@@ -109,18 +116,36 @@ export async function queueCloudReview(pool,sources,{manual=false,now=new Date()
   return transaction(pool,async db=>{
     const policy=await getAdLifecyclePolicy(db),local=localCloudTime(now,policy.timezone);
     const control=(await db.query('SELECT * FROM ad_cloud_control WHERE id=1 FOR UPDATE')).rows[0];
-    if(!manual&&control.scheduled_day===local.day)return {queued:0};
+    const monitored=await getMonitoredAdSources(db,verifiedCloudSources(sources));
+    const batch=manual?'manual-'+randomUUID():'daily-'+local.day;
+    let recoveryPages=null;
+    if(!manual&&control.scheduled_day===local.day){
+      if(providerConfig(env).mode!=='apify')return {queued:0};
+      // A daily batch may already have been scheduled while an older ticket
+      // occupied this page. Repair only the missing page in that same batch.
+      const missing=await db.query(`SELECT DISTINCT prior.source_json->>'page_id' page_id
+        FROM ad_provider_runs old JOIN monitored_ad_cloud_jobs prior ON prior.id=old.job_id
+        WHERE (old.state='start_unknown' OR old.reconciled_at IS NOT NULL)
+          AND old.created_at <= $1::timestamptz - INTERVAL '2 hours'
+          AND (old.created_at AT TIME ZONE $2)::date < $3::date
+          AND NOT EXISTS (SELECT 1 FROM ad_cloud_jobs today WHERE today.batch_key=$4
+            AND today.source_json->>'page_id'=prior.source_json->>'page_id')`,[now,policy.timezone,local.day,batch]);
+      if(!missing.rows.length)return {queued:0};
+      recoveryPages=new Set(missing.rows.map(r=>r.page_id));
+    }
     let recovery=false;
-    if(!manual&&local.hour<policy.daily_scan_hour){
-      const directory=verifiedCloudSources(sources),cutoff=liveAdWindow(now,policy)[0];
+    if(!manual&&!recoveryPages&&local.hour<policy.daily_scan_hour){
+      const directory=monitored,pageIds=directory.map(source=>source.page_id),cutoff=liveAdWindow(now,policy)[0];
       const [active,successful,failed]=await Promise.all([
-        db.query("SELECT COUNT(*)::int count FROM ad_live_status WHERE ad_status='active' AND checked_at>=$1 AND checked_at<=$2",[cutoff,new Date(+now+300000)]),
+        db.query(`SELECT COUNT(*)::int count FROM ad_live_status l LEFT JOIN ad_latest_provider_check scan USING(page_id)
+          WHERE l.ad_status='active' AND l.checked_at>=$1 AND l.checked_at<=$2
+          AND l.page_id=ANY($3::text[]) AND (scan.checked_at IS NULL OR l.checked_at>=scan.checked_at)`,[cutoff,new Date(+now+300000),pageIds]),
         db.query(`SELECT COUNT(DISTINCT source_json->>'page_id')::int count FROM ad_cloud_jobs
           WHERE finished_at>=$1 AND status IN ('partial','complete','no_ads')
-          AND source_json->>'page_id'=ANY($2::text[])`,[cutoff,directory.map(source=>source.page_id)]),
+          AND source_json->>'page_id'=ANY($2::text[])`,[cutoff,pageIds]),
         db.query(`SELECT COUNT(DISTINCT source_json->>'page_id')::int count FROM ad_cloud_jobs
           WHERE finished_at>=$1 AND status IN ('error','blocked','start_unknown')
-          AND source_json->>'page_id'=ANY($2::text[])`,[cutoff,directory.map(source=>source.page_id)])
+          AND source_json->>'page_id'=ANY($2::text[])`,[cutoff,pageIds])
       ]);
       recovery=active.rows[0].count===0&&failed.rows[0].count>0&&successful.rows[0].count<directory.length;
       if(!recovery)return {queued:0};
@@ -128,16 +153,30 @@ export async function queueCloudReview(pool,sources,{manual=false,now=new Date()
     if(manual&&control.manual_after&&+new Date(control.manual_after)>+now)return {queued:0,rate_limited:true};
     if(manual){
       await db.query('UPDATE ad_cloud_control SET manual_after=$1 WHERE id=1',[new Date(+now+5*60000)]);
-      const active=await db.query("SELECT id FROM ad_cloud_jobs WHERE status IN ('queued','running','retry') LIMIT 1");
+      const active=await db.query("SELECT id FROM monitored_ad_cloud_jobs WHERE status IN ('queued','running','retry') LIMIT 1");
       if(active.rows.length)return {queued:0,already_queued:true};
     }
     const prior=await db.query('SELECT brand,MAX(created_at) last_at FROM ad_cloud_jobs GROUP BY brand');
     const dates=new Map(prior.rows.map(r=>[r.brand,+new Date(r.last_at)]));
     // Unverified keyword searches cannot be captured. Every advertiser with a
     // verified numeric page ID receives a daily check.
-    const directory=verifiedCloudSources(sources);
+    const directory=monitored.filter(s=>!recoveryPages||recoveryPages.has(s.page_id));
     const selected=[...directory.filter(x=>x.brand==='Telsim'),...directory.filter(x=>x.brand!=='Telsim').sort((a,b)=>(dates.get(a.brand)||0)-(dates.get(b.brand)||0)||Number(Boolean(b.page_id))-Number(Boolean(a.page_id)))];
-    const batch=manual?'manual-'+randomUUID():'daily-'+local.day;let queued=0;
+    let queued=0;
+    if(!manual && providerConfig(env).mode==='apify'){
+      // A ticket queued behind a lost start can survive across many daily batches.
+      // Supersede only unstarted tickets; the original provider run remains reconcilable.
+      await db.query(`UPDATE ad_cloud_jobs j SET status='skipped',finished_at=$1,
+        note='Başlatılmamış eski taramanın yerine güncel günlük kontrol planlandı.'
+        WHERE j.status='queued' AND j.attempts=0 AND j.batch_key<>$2
+          AND j.source_json->>'page_id'=ANY($3::text[])
+          AND NOT EXISTS (SELECT 1 FROM ad_provider_runs p WHERE p.job_id=j.id)
+          AND EXISTS (SELECT 1 FROM ad_provider_runs old JOIN monitored_ad_cloud_jobs prior ON prior.id=old.job_id
+            WHERE prior.source_json->>'page_id'=j.source_json->>'page_id' AND (old.state='start_unknown' OR old.reconciled_at IS NOT NULL)
+            AND old.created_at <= $1::timestamptz - INTERVAL '2 hours'
+            AND (old.created_at AT TIME ZONE $4)::date < $5::date)`,
+        [now,batch,selected.map(s=>s.page_id),policy.timezone,local.day]);
+    }
     for(const source of selected){
       const active=await db.query("SELECT id FROM ad_cloud_jobs WHERE source_json->>'page_id'=$1 AND status IN ('queued','running','retry') LIMIT 1",[source.page_id]);
       if(active.rows.length)continue;
@@ -282,13 +321,13 @@ export async function persistCloudCapture(db,candidate,job){
 export async function saveCloudCapture(pool,candidate,job,owner){
   return transaction(pool,async db=>{await assertLease(db,owner);return persistCloudCapture(db,candidate,job)});
 }
-async function cloudCoverage(pool){
-  return (await getCloudSourceCoverage(pool))?.coverage||[];
+async function cloudCoverage(pool,sources){
+  return (await getCloudSourceCoverage(pool,{sources}))?.coverage||[];
 }
 async function publishCloudAnalysis(pool,sources,candidate,analysis,owner){
   // The worker lease serializes publication and capture; fence expired workers before importing.
   await transaction(pool,db=>assertLease(db,owner));
-  const at=new Date().toISOString(),coverage=await cloudCoverage(pool),schedule=cloudSchedule(await getAdLifecyclePolicy(pool));
+  const at=new Date().toISOString(),coverage=await cloudCoverage(pool,sources),schedule=cloudSchedule(await getAdLifecyclePolicy(pool));
   const {category_assignment:previousAssignment,...payload}=candidate.payload;
   const feed=validateAdFeed({schema_version:1,producer:'cloud-vision',schedule,
     run:{id:'cloud-'+randomUUID(),checked_at:at,status:coverage.length&&coverage.every(x=>['ok','no_ads'].includes(x.status))?'ok':'partial',coverage},ads:[{...payload,...analysis}]},sources);
@@ -330,17 +369,17 @@ export async function analyzeNextCloudCandidate(pool,sources,owner,{env=process.
 }
 export async function getCloudStatus(pool,{env=process.env,sources=[]}={}){
   const config=visionConfig(env);
-  const [control,jobs,counts,errors,transport,provider,policy]=await Promise.all([
+  const [control,jobs,counts,errors,transport,provider,policy,verified]=await Promise.all([
     pool.query('SELECT heartbeat_at,vision_day,vision_calls,capture_after,scheduled_day FROM ad_cloud_control WHERE id=1'),
-    pool.query(`SELECT DISTINCT ON (j.brand) j.brand,j.source_json->>'page_id' page_id,j.status,j.captured,j.note,j.created_at,j.finished_at,j.available_at,
+    pool.query(`SELECT DISTINCT ON (j.brand) j.id job_id,j.brand,j.source_json->>'page_id' page_id,j.status,j.captured,j.note,j.created_at,j.finished_at,j.available_at,
       COALESCE(live.active_count,0) active_count,live.last_checked_at
-      FROM ad_cloud_jobs j LEFT JOIN ad_source_live_counts live ON live.page_id=j.source_json->>'page_id'
+      FROM monitored_ad_cloud_jobs j LEFT JOIN ad_source_live_counts live ON live.page_id=j.source_json->>'page_id'
       WHERE j.status<>'imported' ORDER BY j.brand,j.created_at DESC,j.id DESC`),
     pool.query('SELECT status,count(*)::int count,MAX(analyzed_at) last_analyzed_at FROM ad_cloud_candidates GROUP BY status'),
     pool.query("SELECT last_error,count(*)::int count FROM ad_cloud_candidates WHERE last_error IS NOT NULL AND status IN ('error','retry') GROUP BY last_error ORDER BY count DESC,last_error"),
-    getProxyPoolStatus(pool,{env}),getProviderStatus(pool,{env}),getAdLifecyclePolicy(pool)]);
+    getProxyPoolStatus(pool,{env}),getProviderStatus(pool,{env}),getAdLifecyclePolicy(pool),getMonitoredAdSources(pool,verifiedCloudSources(sources))]);
   const row=control.rows[0]||{},heartbeat=row.heartbeat_at;
-  return {mode:'cloud',schedule:{...cloudSchedule(policy),last_scheduled_day:row.scheduled_day||null,verified_pages_count:verifiedCloudSources(sources).length},capture_transport:transport,capture_provider:provider,vision_configured:config.configured,
+  return {mode:'cloud',visibility:{max_observation_age_hours:policy.active_max_age_hours},schedule:{...cloudSchedule(policy),last_scheduled_day:row.scheduled_day||null,verified_pages_count:verified.length},capture_transport:transport,capture_provider:provider,vision_configured:config.configured,
     analysis_status:config.configured?'configured':'waiting_config',
     message:!config.configured?'Bulut taraması etkin. Görsel analiz için sunucu API bağlantısı eksik; kaydedilen görseller kuyrukta bekler.':errors.rows.length?'Son görsel analizi tamamlanamadı. Kayıtlar kuyrukta korunuyor; servis bağlantısı ve kota kontrol edilmeli.':'Görseller sunucuda analiz edilir.',
     worker_heartbeat:heartbeat||null,worker_online:Boolean(heartbeat&&Date.now()-+new Date(heartbeat)<180000),
@@ -348,7 +387,7 @@ export async function getCloudStatus(pool,{env=process.env,sources=[]}={}){
     candidates:Object.fromEntries(counts.rows.map(x=>[x.status,x.count])),errors:errors.rows.map(x=>({code:/^(VISION_|CLOUD_)[A-Z0-9_]+$/.test(x.last_error)?x.last_error:'VISION_VALIDATION_ERROR',count:x.count})),sources:jobs.rows};
 }
 export function createCloudWorker(pool,sources,{capture=captureCloudAds,analyze=analyzeCloudImage,env=process.env,log=console.log,providerTick=runProviderTick}={}){
-  let running=false,reportedSources=false;
+  let running=false,reportedSources=false,lastAudit=null;
   return async function tick(){
     if(running)return {status:'busy'};running=true;
     const owner=randomUUID();let lease=false;
@@ -378,18 +417,18 @@ export function createCloudWorker(pool,sources,{capture=captureCloudAds,analyze=
       // Upgrade old HTTP 429 outcomes to bounded retries; hard access/challenge blocks stay blocked.
       const recovered=await pool.query(`UPDATE ad_cloud_jobs SET status='retry',available_at=GREATEST(NOW(),finished_at+INTERVAL '15 minutes')
         WHERE status='blocked' AND note LIKE '%HTTP 429%' AND attempts<3 AND created_at>NOW()-INTERVAL '2 days'
-        AND id IN (SELECT MAX(id) FROM ad_cloud_jobs WHERE status<>'imported' GROUP BY brand) RETURNING available_at`);
+        AND id IN (SELECT MAX(id) FROM monitored_ad_cloud_jobs WHERE status<>'imported' GROUP BY brand) RETURNING available_at`);
       if(recovered.rows.length){
         const after=new Date(Math.max(...recovered.rows.map(x=>+new Date(x.available_at))));
         await pool.query('UPDATE ad_cloud_control SET capture_after=GREATEST(capture_after,$1) WHERE id=1',[after]);
       }
       // An interrupted capture resumes from persisted candidates and remains bounded to three tries.
-      await pool.query("UPDATE ad_cloud_jobs SET status=CASE WHEN attempts>=3 THEN 'error' ELSE 'retry' END,available_at=NOW(),note='Sunucu yeniden başladı; tamamlanan görseller korundu.' WHERE status='running' AND NOT EXISTS (SELECT 1 FROM ad_provider_runs p WHERE p.job_id=ad_cloud_jobs.id)");
-      await pool.query("UPDATE ad_cloud_jobs SET status='error' WHERE status='retry' AND attempts>=3 AND NOT EXISTS (SELECT 1 FROM ad_provider_runs p WHERE p.job_id=ad_cloud_jobs.id)");
+      await pool.query("UPDATE ad_cloud_jobs SET status=CASE WHEN attempts>=3 THEN 'error' ELSE 'retry' END,available_at=NOW(),note='Sunucu yeniden başladı; tamamlanan görseller korundu.' WHERE status='running' AND id IN (SELECT id FROM monitored_ad_cloud_jobs) AND NOT EXISTS (SELECT 1 FROM ad_provider_runs p WHERE p.job_id=ad_cloud_jobs.id)");
+      await pool.query("UPDATE ad_cloud_jobs SET status='error' WHERE status='retry' AND attempts>=3 AND id IN (SELECT id FROM monitored_ad_cloud_jobs) AND NOT EXISTS (SELECT 1 FROM ad_provider_runs p WHERE p.job_id=ad_cloud_jobs.id)");
       for(let n=0;transport.configured&&n<7;n++){
         const cooling=await pool.query('SELECT id FROM ad_cloud_control WHERE id=1 AND capture_after>NOW()');
         if(cooling.rows.length)break;
-        const next=(await pool.query("SELECT * FROM ad_cloud_jobs WHERE status IN ('queued','retry') AND attempts<3 AND available_at<=NOW() AND NOT EXISTS (SELECT 1 FROM ad_provider_runs p WHERE p.job_id=ad_cloud_jobs.id) ORDER BY id LIMIT 1")).rows[0];
+        const next=(await pool.query("SELECT j.* FROM monitored_ad_cloud_jobs j WHERE j.status IN ('queued','retry') AND j.attempts<3 AND j.available_at<=NOW() AND NOT EXISTS (SELECT 1 FROM ad_provider_runs p WHERE p.job_id=j.id) ORDER BY id LIMIT 1")).rows[0];
         if(!next)break;
         let selected=null;
         if(transport.mode==='proxy'&&adLibrarySource(next.source_json)){
@@ -453,6 +492,11 @@ export function createCloudWorker(pool,sources,{capture=captureCloudAds,analyze=
       }
       const analysis=await analyzeNextCloudCandidate(pool,sources,owner,{env,analyze});
       const status=await getCloudStatus(pool,{env,sources});
+      if(provider.mode==='apify'){
+        const monitored=await getMonitoredAdSources(pool,verifiedCloudSources(sources));
+        const audit=JSON.stringify(adScanAudit(status,monitored));
+        if(audit!==lastAudit){log('[ad-scan-audit]',audit);lastAudit=audit;}
+      }
       if(!reportedSources){log('[ad-cloud-source-status]',JSON.stringify(status.sources.map(s=>({brand:s.brand,status:s.status,active_count:s.active_count||0,http_status:Number(s.note?.match(/HTTP (\d{3})/)?.[1])||null}))));reportedSources=true}
       log('[ad-cloud-worker]',JSON.stringify({mode:'cloud',capture_transport:transport.mode,capture_configured:transport.configured,capture_code:transport.code,proxy_count:status.capture_transport.proxy_count||0,proxy_available:status.capture_transport.available_count||0,scan_waiting:scan?.status?.startsWith('waiting')?scan.reason:null,analysis:analysis.status,code:analysis.code||null,brand:analysis.brand||null,category:analysis.category||null,category_evidence_missing:analysis.category_evidence_missing??null,pass:analysis.pass||null,vision_configured:status.vision_configured,candidates:status.candidates,errors:status.errors,calls_today:status.calls_today,scheduled_day:status.schedule.last_scheduled_day}));
       return {scan,analysis};
