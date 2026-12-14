@@ -47,8 +47,9 @@ both original products when it can prove continuity with the following checks.
 2. For a group that would collapse, revalidate the latest stored HTML from a
    successful scan of the same source. Verify the scan and snapshot fingerprints.
    Every latest stored product version must match exactly one archived card by
-   name, full commercial hash and text. Older versions may include a final
-   purchase button after the details button.
+   name, full commercial hash, text and every tracked commercial field.
+   The snapshot must be at least as recent as each matched version. Older
+   versions may include a final purchase button after the details button.
 3. Require the same complete supplier ID set on both pages, with identical
    current cards across the group. Store the proven product-to-supplier mapping
    and proof scan ID in `tariff_slot_bindings` within the publication transaction.

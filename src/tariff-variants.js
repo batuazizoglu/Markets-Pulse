@@ -1,5 +1,5 @@
 import {gunzipSync} from 'node:zlib';
-import {sha256} from './parser.js';
+import {sameTariffObservation, sha256} from './parser.js';
 import {parseValidatedTariffPage} from './tariff-contract.js';
 import {tariffSlotEvidence} from './tariff-slot-evidence.js';
 
@@ -28,7 +28,7 @@ function inventory(html, source, parsed) {
 }
 
 async function lastEvidence(db, source) {
-  const {rows:[proof]} = await db.query(`SELECT s.scan_id, s.html_gzip, s.page_hash, sc.page_hash AS scan_hash
+  const {rows:[proof]} = await db.query(`SELECT s.scan_id, s.captured_at, s.html_gzip, s.page_hash, sc.page_hash AS scan_hash
     FROM snapshots s JOIN scans sc ON sc.id=s.scan_id AND sc.source_id=s.source_id
     WHERE s.source_id=$1 AND sc.status='ok'
     ORDER BY s.captured_at DESC, s.id DESC LIMIT 1`, [source.id]);
@@ -42,7 +42,7 @@ async function lastEvidence(db, source) {
   const parsed = parseValidatedTariffPage(html, source, {includeCardIndexes:true});
   if (proof.page_hash !== proof.scan_hash || sha256(parsed.relevantText) !== proof.page_hash)
     reject('Önceki tarife sayfasının özeti doğrulanamadı');
-  return {scanId:proof.scan_id, groups:inventory(html, source, parsed)};
+  return {scanId:proof.scan_id, capturedAt:proof.captured_at, groups:inventory(html, source, parsed)};
 }
 
 // Old versions may include the final CTA after the detail button. Never
@@ -58,8 +58,14 @@ async function bindPriorSlots(db, source, identity, products, archive, current) 
       new Set(current.map(c => c.slot.evidenceHash)).size !== 1)
     reject('Aynı adlı tekliflerin tümü tek bir koşul kümesine karşılık gelmiyor');
   for (const product of products) {
+    // A committed price change can outlive a failed snapshot write. Never
+    // recover a binding from an older page just because the price returned.
+    if (!product.captured_at || product.captured_at > archive.capturedAt ||
+        (+product.captured_at === +archive.capturedAt && BigInt(product.scan_id) > BigInt(archive.scanId)))
+      reject('Tarife sayfasının kanıtı son teklif sürümünden eski');
     const matches = prior.filter(c => c.slot.title === c.name && c.name === product.current_name &&
-      c.product_hash === product.product_hash && comparableText(c.raw_text) === comparableText(product.raw_text));
+      c.product_hash === product.product_hash && comparableText(c.raw_text) === comparableText(product.raw_text) &&
+      sameTariffObservation(c, product));
     if (matches.length !== 1 || !unmatched.delete(matches[0]))
       reject('Tarihsel teklif tek bir kaynak kartına bağlanamadı');
     byOffer.set(matches[0].slot.offerId, product);
@@ -88,9 +94,11 @@ export async function prepareTariffVariants(db, source, html, parsed, deduped) {
   if (!affected.size) return {cards:deduped, reserved};
 
   const products = groupByIdentity((await db.query(`SELECT p.id, p.identity_base, p.current_name,
-      p.missing_count, v.product_hash, v.raw_text FROM products p
+      p.missing_count, v.* FROM products p
     LEFT JOIN LATERAL (
-      SELECT product_hash, raw_text FROM product_versions WHERE product_id=p.id
+      SELECT scan_id, captured_at, product_hash, raw_text, data_gb, bonus_data_gb, local_tr_minutes, international_minutes,
+        sms, validity_days, red_passport_days, price_try, extras_json
+      FROM product_versions WHERE product_id=p.id
       ORDER BY captured_at DESC, id DESC LIMIT 1
     ) v ON TRUE WHERE p.source_id=$1 AND p.active AND p.identity_base=ANY($2::text[])
     FOR UPDATE OF p`, [source.id,[...affected]])).rows);

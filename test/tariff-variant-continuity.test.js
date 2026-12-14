@@ -151,6 +151,34 @@ test('all latest versions need both the archived hash and the observed text',asy
   await assertRejected(page(equal));
 });
 
+test('archived hash and text cannot override contradictory stored price or benefit fields',async()=>{
+  await baseline();
+  await db.query('UPDATE product_versions SET price_try=655 WHERE price_try=649');
+  await assertRejected(page(equal));
+  await db.query('UPDATE product_versions SET price_try=649, sms=300 WHERE price_try=655');
+  await assertRejected(page(equal));
+  assert.deepEqual(await rows('SELECT * FROM tariff_slot_bindings'),[]);
+});
+
+test('an old snapshot cannot bind a later price reversal after two evidence writes fail',async()=>{
+  await baseline();
+  const noSnapshots={
+    transaction:callback=>db.transaction(callback),
+    query(sql,args){
+      if (/INSERT INTO snapshots/.test(sql)) throw new Error('Injected snapshot failure');
+      return db.query(sql,args);
+    }
+  };
+  for (const offers of [[offer(595,749),offer(549,899)],[offer(595,799),offer(549,649)]]) {
+    const result=await scan(page(offers),noSnapshots);
+    assert.equal(result.ok,true);
+    assert.match(result.evidence_error,/Injected snapshot failure/);
+  }
+  assert.equal((await rows('SELECT id FROM snapshots')).length,1);
+  await assertRejected(page(equal));
+  assert.deepEqual(await rows('SELECT * FROM tariff_slot_bindings'),[]);
+});
+
 test('a raw text mismatch outside the purchase control is unsafe even with the original hash',async()=>{
   await baseline();
   await db.query("UPDATE product_versions SET raw_text=replace(raw_text,'500 DK','600 DK') WHERE price_try=649");
