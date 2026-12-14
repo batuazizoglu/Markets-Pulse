@@ -3,6 +3,7 @@ import { pool } from './db.js';
 import { TRACKED_FIELDS } from './config.js';
 import { rebaseCardBoundaries, recoverEmbeddedCards, rebaseCommercialTerms, sha256 } from './parser.js';
 import { parseValidatedTariffPage } from './tariff-contract.js';
+import {prepareTariffVariants} from './tariff-variants.js';
 import { matchCardsToProducts } from './matcher.js';
 import { captureEvidenceScreenshots } from './screenshot.js';
 
@@ -57,11 +58,11 @@ export async function scanSource(source, {db=pool, fetchPage=fetch, captureEvide
     assertSourceResponseUrl(source.url, response.url);
     // Validate the complete HTML card catalogue before deduplication or any
     // product writes: a dropped malformed card must never imply a removal.
-    const parsed = parseValidatedTariffPage(html, source);
+    const parsed = parseValidatedTariffPage(html, source, {includeCardIndexes:true});
     const {relevantText} = parsed;
     validation = parsed.validation || null;
     pageHash = sha256(relevantText);
-    const cards = dedupeCards(parsed.cards);
+    let cards = dedupeCards(parsed.cards);
     parsedCount = cards.length;
 
     if (cards.length === 0) throw new Error('Parser returned 0 tariff cards; source layout may have changed.');
@@ -70,8 +71,10 @@ export async function scanSource(source, {db=pool, fetchPage=fetch, captureEvide
     // one unit. A failed write cannot leak a partly updated catalogue/email.
     const meaningfulChanges = await scanTransaction(db, async client => {
       await assertExcludedTariffsUntracked(source, validation, cards, client);
-      await assertNoAmbiguousVariantCollapse(source, parsed.cards, cards, client);
-      const changeCount = await processCards(source, scanId, cards, baseline, started, client);
+      const resolved = await prepareTariffVariants(client, source, html, parsed, cards);
+      cards = resolved.cards;
+      parsedCount = cards.length;
+      const changeCount = await processCards(source, scanId, cards, baseline, started, client, resolved.reserved);
       const removedCount = await processMissing(source, scanId, cards, baseline, started, client);
       await client.query(`UPDATE scans SET finished_at=clock_timestamp(), status='ok', http_status=$1, response_ms=$2, page_hash=$3, parsed_count=$4, error=NULL WHERE id=$5`,
         [responseStatus, Date.now()-t0, pageHash, parsedCount, scanId]);
@@ -176,31 +179,6 @@ async function assertExcludedTariffsUntracked(source, validation, cards, db) {
   }
 }
 
-async function assertNoAmbiguousVariantCollapse(source, rawCards, dedupedCards, db) {
-  const groups = new Map();
-  for (const card of rawCards) {
-    const group = groups.get(card.identity_base) || {raw:0, unique:0, hashes:new Set()};
-    group.raw++;
-    group.hashes.add(card.product_hash);
-    groups.set(card.identity_base,group);
-  }
-  for (const card of dedupedCards) groups.get(card.identity_base).unique++;
-  const collapsed = [...groups].filter(([,group]) => group.hashes.size < group.raw);
-  if (!collapsed.length) return;
-  const active = (await db.query(`SELECT identity_base,COUNT(*)::int AS active_count FROM products
-    WHERE source_id=$1 AND active=TRUE GROUP BY identity_base`,[source.id])).rows;
-  const counts = new Map(active.map(row=>[row.identity_base,Number(row.active_count)]));
-  for (const [identity,group] of collapsed) {
-    const count = counts.get(identity) || 0;
-    if (count <= group.unique) continue;
-    // Identical static markup may safely repeat one known offer. Two tracked
-    // offers converging to the same terms cannot safely become one identity.
-    const error = new Error('Aynı adlı tekliflerin ayrı kimlikleri doğrulanamadı. Son doğrulanmış veriler korundu.');
-    error.code = 'TARIFF_CONTRACT_ERROR';
-    throw error;
-  }
-}
-
 async function scanTransaction(db, callback) {
   if (typeof db.connect !== 'function') return db.transaction(callback);
   const client = await db.connect();
@@ -228,7 +206,7 @@ function dedupeCards(cards) {
   return unique;
 }
 
-export async function processCards(source, scanId, cards, baseline, capturedAt, db = pool) {
+export async function processCards(source, scanId, cards, baseline, capturedAt, db = pool, reserved = new Map()) {
   const { rows: current } = await db.query(`
     SELECT p.*,
       v.data_gb, v.bonus_data_gb, v.local_tr_minutes, v.international_minutes, v.sms,
@@ -241,7 +219,7 @@ export async function processCards(source, scanId, cards, baseline, capturedAt, 
     WHERE p.source_id=$1 AND p.active=TRUE
   `,[source.id]);
 
-  const matches = matchCardsToProducts(cards, current);
+  const matches = matchCardsToProducts(cards, current, reserved);
   // Red Junior was previously swallowed by the preceding card. Its dated raw
   // evidence is a baseline, not a newly launched tariff. Use the latest such
   // observation so a genuine concurrent Junior change remains detectable.
