@@ -38,6 +38,17 @@ CREATE TABLE IF NOT EXISTS products (
 CREATE INDEX IF NOT EXISTS idx_products_source_active ON products(source_id, active);
 CREATE INDEX IF NOT EXISTS idx_products_identity ON products(source_id, identity_base);
 
+-- Only populated for proven one-to-one supplier slots. Keep historical
+-- versions, product identities and changes exactly as originally recorded.
+CREATE TABLE IF NOT EXISTS tariff_slot_bindings (
+  product_id BIGINT PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+  source_id BIGINT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  identity_base TEXT NOT NULL,
+  offer_id TEXT NOT NULL CHECK (offer_id ~ '^[1-9][0-9]*$'),
+  proof_scan_id BIGINT NOT NULL REFERENCES scans(id),
+  UNIQUE (source_id, offer_id)
+);
+
 CREATE TABLE IF NOT EXISTS product_versions (
   id BIGSERIAL PRIMARY KEY,
   product_id BIGINT NOT NULL REFERENCES products(id) ON DELETE CASCADE,

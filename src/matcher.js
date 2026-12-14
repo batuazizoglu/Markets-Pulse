@@ -1,7 +1,19 @@
-export function matchCardsToProducts(cards, products) {
+export function matchCardsToProducts(cards, products, reserved = new Map()) {
+  // Reserve both ends of each proven match before ranking legacy candidates.
+  const matches = new Map();
+  const reservedIds = new Set();
+  for (const [index, id] of reserved) {
+    const product = products.find(p => String(p.id) === id);
+    if (!product || reservedIds.has(id) || product.identity_base !== cards[index]?.identity_base)
+      throw new Error('TARIFF_CONTRACT_ERROR: Kayıtlı teklif eşleşmesi doğrulanamadı.');
+    matches.set(index, product);
+    reservedIds.add(id);
+  }
   const pairs = [];
   for (let ci = 0; ci < cards.length; ci++) {
+    if (matches.has(ci)) continue;
     for (let pi = 0; pi < products.length; pi++) {
+      if (reservedIds.size && reservedIds.has(String(products[pi].id))) continue;
       const c = cards[ci], p = products[pi];
       const score = matchScore(c, p);
       if (score >= 50) pairs.push({ ci, pi, score });
@@ -11,7 +23,6 @@ export function matchCardsToProducts(cards, products) {
   pairs.sort((a, b) => b.score - a.score);
   const usedCards = new Set();
   const usedProducts = new Set();
-  const matches = new Map();
 
   for (const pair of pairs) {
     if (usedCards.has(pair.ci) || usedProducts.has(pair.pi)) continue;

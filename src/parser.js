@@ -222,6 +222,10 @@ function sameObservationValue(a,b) {
   return Number.isFinite(Number(a)) && Number.isFinite(Number(b)) && Number(a) === Number(b);
 }
 
+export function sameTariffObservation(left, right) {
+  return observedFields.every(field=>sameObservationValue(left[field],right[field]));
+}
+
 function detailBoundaryObservation(previous) {
   const raw = typeof previous.raw_text === 'string' ? previous.raw_text.trim() : '';
   if (!raw) return null;
@@ -254,8 +258,8 @@ function detailBoundaryObservation(previous) {
   }
   if (!following && !sectionTail) return null;
   const legacy = parseCard(lines,previous.position || 0);
-  if (!observedFields.every(field=>sameObservationValue(previous[field],legacy[field]))) return null;
-  if (observedFields.every(field=>sameObservationValue(previous[field],prefix[0][field]))) return null;
+  if (!sameTariffObservation(previous, legacy)) return null;
+  if (sameTariffObservation(previous, prefix[0])) return null;
   return prefix[0];
 }
 

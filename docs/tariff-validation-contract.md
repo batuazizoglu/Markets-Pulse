@@ -26,14 +26,45 @@ GSM card shapes, not every offer on the website.
   failures remain evidence warnings and do not invalidate a committed scan.
 - A package removal still requires two successful observations without it.
   Rejected scans never count as absence evidence.
-- If previously separate tracked variants collapse to an identical value/hash,
-  duplicate removal is rejected for review instead of declaring one offer gone.
+- If previously separate tracked variants converge to identical terms, publication
+  requires the continuity evidence below.
   Repeated markup for an already single tracked offer remains valid.
 
 All fields end at the exact detail or purchase control. Legacy spill correction
 requires the original raw observation to prove the boundary and the recorded
 values. It does not delete or rewrite historical observations. Genuine concurrent
 price and condition changes continue through the normal timeline/email path.
+
+## Converging variants on Diğer Faturalı
+
+Two previously distinct Super Simple 25 + 25 GB Özgür Pass offers reached equal
+terms in December. Dropping either row risks a false removal. The scanner keeps
+both original products when it can prove continuity with the following checks.
+
+1. Validate the official catalogue and its selected Tümü filter. Match every
+   physical card to its rendered CMS record and require unique supplier IDs.
+   Card order identifies a render slot only within a single response.
+2. For a group that would collapse, revalidate the latest stored HTML from a
+   successful scan of the same source. Verify the scan and snapshot fingerprints.
+   Every latest stored product version must match exactly one archived card by
+   name, full commercial hash, text and every tracked commercial field.
+   The snapshot must be at least as recent as each matched version. Older
+   versions may include a final purchase button after the details button.
+3. Require the same complete supplier ID set on both pages, with identical
+   current cards across the group. Store the proven product-to-supplier mapping
+   and proof scan ID in `tariff_slot_bindings` within the publication transaction.
+   Reserve both sides before matching the rest of the catalogue. Later price
+   changes, reordering and splits follow the stored source and offer IDs.
+4. Reject missing or changed IDs, incomplete evidence and ambiguous matches.
+   A rejected scan leaves product history and missing counters untouched and
+   cannot enqueue a change notification.
+
+The new table starts empty. There is no backfill or manual reassignment.
+For deployment verification check the next `diger-faturali` scan, bindings and
+price events together. Confirm a repeat produces zero further events. If prior
+evidence is unavailable, keep the last good catalogue and review the archive.
+Rolling back the application leaves the table intact and restores the previous
+rejection on convergence.
 
 ## Explicit coverage and remaining identity limitations
 
@@ -86,7 +117,7 @@ added to the exclusions merely to make a scan green.
 ## Validation and maintenance
 
 Run `npm test`, plus source syntax checks and `git diff --check`. Focused coverage
-is in `tariff-contract.test.js`, `tariff-scan-validation.test.js`,
+is in `tariff-contract.test.js`, `tariff-scan-validation.test.js`, `tariff-variant-continuity.test.js`,
 `tariff-card-boundaries.test.js`, `tariff-card-recovery.test.js`, and
 `competitive-changes.test.js`.
 
