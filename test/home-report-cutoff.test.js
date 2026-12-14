@@ -1,0 +1,62 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {PGlite} from '@electric-sql/pglite';
+import {SCHEMA_SQL} from '../src/schema.js';
+import {HOME_INTERNET_SOURCES,getHomeInternetMarket,marketPayload} from '../src/home-internet.js';
+import {buildReportContext,sourceHealth} from '../src/report-data.js';
+import {buildDailyBrief} from '../src/daily-brief.js';
+
+const now='2024-12-14T06:00:00.000Z',later='2024-12-14T06:00:00.001Z';
+const metadata=slug=>({parser_version:'home-isp-2',
+  source_revision:HOME_INTERNET_SOURCES.find(s=>s.slug===slug).revision||1});
+
+test('historical home reads with no checks never bootstrap the live scanner',async()=>{
+  const pool={query:async sql=>{
+    assert.match(sql,/^SELECT /i,'a report cannot initiate a scan or mutate history');
+    return {rows:[]};
+  }};
+  const home=await getHomeInternetMarket(pool,{days:1,now});
+  assert.equal(home.products.length,0);
+  assert.ok(home.sources.every(s=>s.retired||s.status==='pending'));
+});
+
+test('daily report freezes both latest and fallback checks and rejects incompatible snapshots',async t=>{
+  const db=new PGlite();
+  t.after(()=>db.close());
+  await db.exec(SCHEMA_SQL);
+  const scan=(slug,at,status,name,meta={})=>db.query(`INSERT INTO home_internet_scans
+    (source_slug,provider,source_name,source_url,captured_at,status,parsed_count,payload_json,source_meta_json)
+    VALUES($1,'ISP',$1,'https://example.com',$2,$3,$4,$5::jsonb,$6::jsonb)`,
+    [slug,at,status,name?1:0,JSON.stringify(name?[{name,source_slug:slug,product_family:slug==='telsim-redbox'?'fwa':'fixed'}]:[]),
+      JSON.stringify({...metadata(slug),...meta})]);
+  await scan('extend-wdsl',now,'ok','Before cutoff');
+  await scan('extend-wdsl',later,'error');
+  await scan('extend-fiber',now,'ok','Wrong parser',{parser_version:'legacy'});
+  await scan('telsim-home',now,'ok','Wrong revision',{source_revision:999});
+  await scan('telsim-redbox',now,'ok','Retained');
+  await scan('telsim-redbox',now,'error'); // same timestamp, larger ID wins
+  await scan('telsim-redbox',later,'ok','Future recovery');
+  await scan('kktcell-superbox',later,'ok','Superbox Future');
+  const ctx=await buildReportContext(db,'daily',{now},{
+    currentBenchmark:async()=>({overall_score:null,segment_scores:[]}),sourceHealth,getHomeInternetMarket
+  });
+  const {fixed,fwa}=ctx.daily_home;
+  assert.deepEqual(fixed.products.map(p=>[p.name,p.stale]),[['Before cutoff',false]]);
+  assert.deepEqual(fwa.products.map(p=>[p.name,p.stale]),[['Retained',true]]);
+  assert.equal(fwa.sources.find(s=>s.slug==='telsim-redbox').status,'error');
+  assert.equal(fwa.sources.find(s=>s.slug==='kktcell-superbox').status,'pending');
+  const {domains}=buildDailyBrief(ctx).coverage;
+  assert.equal(domains.find(d=>d.domain==='fixed').checked,1);
+  assert.equal(domains.find(d=>d.domain==='fwa').checked,0);
+});
+
+test('campaign expiration uses the report day in Famagusta and future rows cannot supply evidence',()=>{
+  const slug='fixnet-campaigns';
+  const scan={source_slug:slug,status:'ok',captured_at:'2024-12-13T21:59:00Z',
+    source_meta_json:{...metadata(slug),campaigns:[{availability:'active',expires_at:'2024-12-13'}]}};
+  const read=at=>marketPayload([scan],[],[],{now:at}).campaigns[0];
+  assert.equal(read('2024-12-13T21:59:59Z').availability,'active');
+  assert.equal(read('2024-12-13T22:00:00Z').availability,'expired');
+  const future={...scan,captured_at:later};
+  assert.deepEqual(marketPayload([future],[],[future],{now}).campaigns,[]);
+});

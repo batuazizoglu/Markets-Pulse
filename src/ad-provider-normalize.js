@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto';
 import {safeProviderImageUrl} from './ad-provider-client.js';
-import {adLibraryUrl} from './ad-library-url.js';
+import {sameAdLibraryQuery} from './ad-library-url.js';
 
 const ID = /^\d{5,30}$/;
 const object = value => value && typeof value==='object' && !Array.isArray(value);
@@ -31,21 +31,29 @@ export function normalizeProviderItem(item,source) {
     try {inputPage=new URL(item.inputUrl).searchParams.get('view_all_page_id');} catch {return result;}
   }
   if (!page.valid || !ad.valid || (page.value && page.value!==String(source.page_id)) || (inputPage && inputPage!==String(source.page_id))) return {...result,error:'PROVIDER_IDENTITY_MISMATCH'};
+  // Apify can emit a single error row for either an empty or a private
+  // source. It is never zero evidence. Only the exact scoped response may
+  // request an independent count; denials and other errors remain failures.
+  if(item.error==='no_items' && text(item.errorDescription)==='Empty or private data for provided input' &&
+    Object.keys(item).every(k=>['error','errorDescription','url','inputUrl','pageId','pageID','page_id'].includes(k)) &&
+    sameAdLibraryQuery(item.url??item.inputUrl,source) &&
+    (!present(item.inputUrl)||sameAdLibraryQuery(item.inputUrl,source))){
+    return {...result,kind:'empty_hint',error:'PROVIDER_SOURCE_NO_ITEMS'};
+  }
   if (item.error || item.errorDescription) return {...result,kind:'error',error:errorCode(String(item.error || '')+' '+String(item.errorDescription || ''))};
   const totals=[item.totalCount,item.expected_ads].filter(present);
   const flags=[item.isResultComplete,item.coverage_complete].filter(present);
   const exact=totals.every(n=>Number.isSafeInteger(n)&&n>=0&&n<=2147483647&&n===totals[0]);
-  let sameScope=true;
-  if(present(item.inputUrl)){
-    const expected=new URL(adLibraryUrl(source)),actual=URL.canParse(item.inputUrl)?new URL(item.inputUrl):null;
-    expected.searchParams.sort();actual?.searchParams.sort();
-    sameScope=actual?.href===expected.href;
-  }
+  // The actor uses both url and inputUrl for source summaries. A creative
+  // can have its own unrelated destination URL, so only check url on summaries.
+  const urls=[item.inputUrl,...(ad.value?[]:[item.url])].filter(present);
+  const sameScope=urls.every(url=>sameAdLibraryQuery(url,source)) &&
+    (totals[0]!==0||!!page.value||urls.length>0);
   if(!exact || (present(item.totalCountIsMinimum)&&item.totalCountIsMinimum!==false) || !sameScope || flags.some(f=>typeof f!=='boolean'))result.complete=false;
   else {
     result.expected_count=totals[0]??null;
     if(flags.length)result.complete=flags.every(f=>f===true);
-    if(!ad.value && result.complete===true && result.expected_count==null && !page.value && !inputPage)result.complete=null;
+    if(!ad.value && result.complete===true && result.expected_count==null && !page.value && !urls.length)result.complete=null;
   }
   if (!ad.value) return result.expected_count!==null || result.complete!==null ? {...result,kind:'summary',page_id:page.value || String(source.page_id),error:null} : result;
   if (!page.value) return {...result,error:'PROVIDER_IDENTITY_MISSING'};

@@ -140,12 +140,34 @@ test('worker handoff precedes daily scheduling and is restart-safe while provide
 test('a finished daily source error gets one scoped recheck without changing the original run',async()=>{
   const db=await fixture();
   try{
-    const batch='daily-'+localCloudTime(new Date()).day;
+    const now=new Date('2026-12-14T05:10:00Z');
+    const batch='daily-'+localCloudTime(now).day;
     const job=(await db.query("UPDATE ad_cloud_jobs SET batch_key=$1,status='partial' WHERE brand='Kıbrıs Online' RETURNING id",[batch])).rows[0];
-    await db.query("INSERT INTO ad_provider_runs(job_id,state,last_error,max_run_usd,finished_at) VALUES($1,'partial','PROVIDER_SOURCE_ERROR',0.10,NOW())",[job.id]);
-    await handoff(db);
-    await handoff(db);
-    const rows=(await db.query("SELECT status FROM ad_cloud_jobs WHERE brand='Kıbrıs Online' ORDER BY id")).rows;
-    assert.deepEqual(rows,[{status:'partial'},{status:'queued'}]);
+    await db.query("INSERT INTO ad_provider_runs(job_id,state,last_error,max_run_usd,finished_at,run_id,source_exhausted) VALUES($1,'partial','PROVIDER_SOURCE_ERROR',0.10,$2,'testRun',TRUE)",[job.id,now]);
+    const tick=at=>queueProviderHandoff(db,HOME_INTERNET_SOURCES,'handoff-test',{env,now:at});
+    await tick(now);
+    await tick(new Date(+now+60000));
+    const rows=(await db.query("SELECT status,available_at FROM ad_cloud_jobs WHERE brand='Kıbrıs Online' ORDER BY id")).rows;
+    assert.deepEqual(rows.map(r=>r.status),['partial','queued']);
+    assert.equal(+rows[1].available_at,+now+15*60000);
+    await tick(new Date('2026-12-14T22:01:00Z'));
+    const after=(await db.query("SELECT status FROM ad_cloud_jobs WHERE brand='Kıbrıs Online' ORDER BY id")).rows;
+    assert.deepEqual(after,[{status:'partial'},{status:'skipped'}]);
+    assert.equal((await db.query('SELECT COUNT(*)::int n FROM ad_provider_budget')).rows[0].n,0);
   }finally{await db.close();}
+});
+
+test('an empty detail result with a confirmed positive count gets one recheck, an ambiguous count does not',async()=>{
+  const db=await fixture();
+  try{
+    const now=new Date('2026-12-14T05:10:00Z');
+    for(const [brand,expected,error] of [['KKTCELL',4,'PROVIDER_COUNT_MISMATCH'],['Telsim',null,'PROVIDER_COUNT_UNCONFIRMED']]){
+      const job=(await db.query("UPDATE ad_cloud_jobs SET batch_key='daily-2026-12-14',status='partial' WHERE brand=$1 RETURNING id",[brand])).rows[0];
+      await db.query(`INSERT INTO ad_provider_runs(job_id,state,last_error,max_run_usd,finished_at,run_id,source_exhausted,expected_ads,no_items_reported)
+        VALUES($1,'partial',$2,0.10,$3,'testRun',TRUE,$4,TRUE)`,[job.id,error,now,expected]);
+    }
+    for(let i=0;i<2;i++)await queueProviderHandoff(db,HOME_INTERNET_SOURCES,'handoff-test',{env,now});
+    const rows=(await db.query("SELECT brand FROM ad_cloud_jobs WHERE batch_key LIKE 'provider-source-recheck-%'")).rows;
+    assert.deepEqual(rows,[{brand:'KKTCELL'}]);
+  }finally{await db.close()}
 });

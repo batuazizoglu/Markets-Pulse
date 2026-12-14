@@ -27,7 +27,53 @@ export function jsonLiteral(text,start){
   }
   throw new Error('Eksik paket JSON verisi');
 }
+// The Nethouse catalogue now renders one selected term per list item. The
+// approximate monthly equivalent and other cards' prices are never offers.
+function nethouseCards(html,source){
+  const $=cheerio.load(html);
+  $('script,style,noscript,svg,template,nav,footer').remove();
+  $('br,div,li,p,h1,h3,span,strong').append(' ');
+  const text=clean($('body').text());
+  if(!/Nethouse (?:Ev İnterneti|İnternet Paketleri)/i.test(text))return null;
+  const totals=[...text.matchAll(/\b(\d+)\s*paket\b|Tümünü Görüntüle\s*\((\d+)\)/gi)].map(m=>Number(m[1]||m[2]));
+  const rows=new Map();
+  for(const heading of $('li h3').toArray()){
+    const card=$(heading).closest('li'),name=clean($(heading).text());
+    const label=name.match(/^(NET(?:-D[İI]G[İI])?|PLUS|OYUNCU|ADSL|VDSL|AIRFIBER)\s+(\d+)(?:\/(\d+))?\b/i);
+    if(!label)continue;
+    const raw=clean(card.text());
+    const prices=[...raw.matchAll(/(?:^|\s)(\d+(?:\.\d{3})*(?:,\d{1,2})?)\s*₺\s*(\d+)\s*Ay\s+toplam/gi)];
+    const down=n(raw.match(/(\d+)\s*Mbps\s*İndirme Hızı/i)?.[1]);
+    const up=n(raw.match(/(\d+)\s*Mbps\s*Yükleme Hızı/i)?.[1]);
+    const gift=raw.match(/(\d+)\s*Ay Alana (\d+)\s*Ay Bedava/i);
+    if(card.find('h3').length!==1||prices.length!==1||!down||down!==Number(label[2])||(label[3]&&up!==Number(label[3])))return [];
+    const duration=Number(prices[0][2]),total=n(prices[0][1]),type=label[1];
+    if(!duration||!total||(gift&&Number(gift[1])!==duration))return [];
+    const technology=/^AIRFIBER/i.test(type)?'Airfiber':/^[AV]DSL/i.test(type)?type.toUpperCase():'WDSL';
+    const links=card.find('a[href]').filter((_,a)=>/Şimdi Başvur/i.test(clean($(a).text())));
+    if(links.length!==1)return [];
+    const href=links.attr('href');
+    if(!URL.canParse(href,source.url))return [];
+    const url=new URL(href,source.url),id=url.searchParams.get('paket');
+    if(url.origin!==new URL(source.url).origin||url.username||url.password)return [];
+    // Airfiber applications open a shared address form without a package ID.
+    if(technology!=='Airfiber'||id!==null){
+      if(url.pathname!=='/basvuru'||!/^\d+$/.test(id)||url.searchParams.getAll('paket').length!==1)return [];
+    }
+    const key=source.slug+'|'+(id||[technology,name,duration].join('|'));
+    if(rows.has(key))return [];
+    rows.set(key,base(source,{name,technology,product_key:key,product_url:id?url.href:source.url,
+      speed_down_mbps:down,speed_up_mbps:up,duration_months:duration,bonus_months:Number(gift?.[2]||0),
+      total_price_try:total,install_fee_try:/Ücretsiz Kurulum/i.test(raw)?0:null,unlimited:/Limitsiz/i.test(raw)?true:null,raw_text:raw}));
+  }
+  // A truncated catalogue would otherwise manufacture package removals.
+  return totals.length&&totals.every(count=>count===rows.size)?[...rows.values()]:[];
+}
 export function parseNetonline(html,source){
+  if(source.slug==='nethouse-home'){
+    const cards=nethouseCards(html,source);
+    if(cards!==null)return cards;
+  }
   const datasets=[];
   for(const m of html.matchAll(/(?:const|let|var)\s+(?:o_services|a_all_services|a_wdsl_hizmet|a_adsl_hizmet|a_vdsl_hizmet)\s*=\s*/g)){
     const at=m.index+m[0].length,tail=html.slice(at);
@@ -230,6 +276,34 @@ function royalnet(html,source){
 }
 function goldsurf(html,source){
   const $=document(html),text=clean($.root().text()),out=[];
+  // The new site labels each table with the package and each row with its
+  // exact paid term and optional free months. Never scan across table cells.
+  const seen=new Set();
+  for(const el of $('table').toArray()){
+    const table=$(el),caption=clean(table.find('caption').text());
+    const title=caption.replace(/\s+paket fiyatları$/i,'')||
+      (table.parent().find('table').length===1?clean(table.parent().find('h3').text()):'');
+    const speed=n(title.match(/^(\d+)\s*Mbit$/i)?.[1]);
+    if(!speed&&!/^(Basic|Gold|Premium)$/i.test(title)){
+      if(/paket fiyatları$/i.test(caption))return [];
+      continue;
+    }
+    const name=speed?'ADSL '+speed+' Mbps':title;
+    const rows=table.find('tr').filter((_,row)=>$(row).find('td').length>0);
+    if(!rows.length)return [];
+    for(const row of rows.toArray()){
+      const cells=$(row).children('th,td').map((_,cell)=>clean($(cell).text())).get();
+      const term=cells[0]?.match(/^(\d+)\s*ay(?:\s*\+\s*(\d+)\s*ay)?$/i);
+      const price=n(cells[1]?.match(/^₺\s*(\d+(?:\.\d{3})*(?:,\d{1,2})?)$/)?.[1]);
+      if(cells.length!==2||!Number(term?.[1])||!price)return [];
+      const duration=Number(term[1]),key=[source.slug,name,duration].join('|');
+      if(seen.has(key))return [];
+      seen.add(key);
+      out.push(base(source,{name,technology:speed?'ADSL':'WDSL',product_key:key,speed_down_mbps:speed,
+        duration_months:duration,bonus_months:Number(term[2]||0),total_price_try:price,raw_text:[name,...cells].join(' ')}));
+    }
+  }
+  if(out.length)return out;
   for(const name of ['Premium','Gold']){
     const start=text.indexOf(name+' 12 Ay'),end=text.indexOf('Kapat',start);
     if(start<0||end<start)continue;const raw=text.slice(start,end);

@@ -15,6 +15,10 @@ const after = (date,delay) => new Date(Math.min(Date.UTC(9999,11,31),+date+delay
 const delayFor = error => Math.max(60000,Number.isFinite(error?.retry_after_ms) && error.retry_after_ms>0 ? error.retry_after_ms : 60000);
 const isRate = error => error?.http_status===429 || /RATE_LIMITED$/.test(safeCode(error));
 const isAuth = error => [401,403,407,451].includes(error?.http_status) || /(?:AUTH_FAILED|ACCESS_DENIED)$/.test(safeCode(error));
+// Only CDN throttling and transient server failures get extra attempts. The same persisted cap applies to
+// selecting work and recovering an attempt interrupted by a worker restart.
+const MEDIA_TRANSIENT_ATTEMPTS=5;
+const mediaAttemptLimitSql=`CASE WHEN last_error IN ('MEDIA_RATE_LIMITED','MEDIA_SERVER_UNAVAILABLE') THEN ${MEDIA_TRANSIENT_ATTEMPTS} ELSE 3 END`;
 
 async function transaction(pool,owner,assertLease,fn) {
   const db=pool.connect ? await pool.connect() : pool;
@@ -37,6 +41,7 @@ export function providerCoverageReasons(run,tally){
   if(run.coverage_denied)reasons.push('supplier_incomplete');
   if(!run.source_exhausted)reasons.push('dataset_incomplete');
   if(run.rows_rejected)reasons.push('rejected_rows');
+  if(run.no_items_reported)reasons.push('empty_or_private');
   if(tally.pending)reasons.push('media_pending');
   if(tally.missing||tally.errors)reasons.push('media_missing');
   if(['creating','running','importing'].includes(run.count_state))reasons.push('source_count_pending');
@@ -50,13 +55,25 @@ export function providerCoverageReasons(run,tally){
 
 async function finish(db,run,now) {
   const tally=await counts(db,run.job_id);
-  if(tally.pending){await db.query('UPDATE ad_provider_runs SET updated_at=$2 WHERE job_id=$1',[run.job_id,now]);return {...tally,status:'downloading',job_id:run.job_id};}
-  const complete=run.coverage_complete && !run.coverage_denied && run.source_exhausted && !run.limit_reached && !run.rows_rejected && !tally.missing && !tally.errors && run.expected_ads!=null && run.expected_ads===tally.ads;
+  if(tally.pending){
+    // A long wait on the last asset must leave the worker free for another
+    // advertiser without shortening a source-wide rate-limit pause.
+    await db.query(`UPDATE ad_provider_runs SET updated_at=$2,next_poll_at=GREATEST(next_poll_at,
+      (SELECT MIN(available_at) FROM ad_provider_assets WHERE job_id=$1 AND status IN ('pending','retry')))
+      WHERE job_id=$1`,[run.job_id,now]);
+    return {...tally,status:'downloading',job_id:run.job_id};
+  }
+  const zeroVerified=!run.no_items_reported||(run.count_state==='complete'&&run.expected_ads===0);
+  const complete=zeroVerified && run.coverage_complete && !run.coverage_denied && run.source_exhausted && !run.limit_reached && !run.rows_rejected && !tally.missing && !tally.errors && run.expected_ads!=null && run.expected_ads===tally.ads;
   const state=complete ? 'complete' : 'partial';
   const jobStatus=complete ? (tally.ads===0 ? 'no_ads' : 'ok') : 'partial';
-  const note=`Sağlayıcıdan ${tally.ads} reklamda ${tally.assets} görsel kaydı bulundu; ${tally.captured} görsel arşivlendi, ${tally.missing+tally.errors} eksik/hatalı. `+
+  const note=run.no_items_reported&&!complete
+    ?(run.expected_ads>0?'Sağlayıcı reklam bildirdi ancak ayrıntılar alınamadı.':'Sağlayıcı boş veya erişilemeyen sonuç bildirdi. Reklam sayısı doğrulanamadı.')
+    :`Sağlayıcıdan ${tally.ads} reklamda ${tally.assets} görsel kaydı bulundu; ${tally.captured} görsel arşivlendi, ${tally.missing+tally.errors} eksik/hatalı. `+
     (complete ? 'Sağlayıcının bildirdiği sonuçlar tamamlandı.' : 'Kaynak kapsamının tamamı doğrulanmadı; sonuçlar kısmi olarak gösteriliyor.');
-  await db.query('UPDATE ad_provider_runs SET state=$2,updated_at=$3,finished_at=$3,coverage_complete=$4 WHERE job_id=$1',[run.job_id,state,now,complete]);
+  await db.query(`UPDATE ad_provider_runs SET state=$2,updated_at=$3,finished_at=$3,coverage_complete=$4,
+    last_error=CASE WHEN last_error='MEDIA_RATE_LIMITED' AND $5 THEN count_last_error ELSE last_error END
+    WHERE job_id=$1`,[run.job_id,state,now,complete,!tally.errors]);
   await db.query('UPDATE ad_cloud_jobs SET status=$2,note=$3,finished_at=$4 WHERE id=$1',[run.job_id,jobStatus,note,now]);
   if(complete){
     const seen=(await db.query('SELECT DISTINCT ad_id FROM ad_provider_assets WHERE job_id=$1',[run.job_id])).rows.map(row=>row.ad_id);
@@ -120,13 +137,16 @@ async function verifyMissingTotal(run,{atomic,api,env,now,timezone}){
   }
   const budgetDay=run.budget_day||dayAt(new Date(run.created_at),timezone);
   if(!allowance||run.coverage_denied||run.limit_reached||!run.source_exhausted||run.rows_rejected||
-    !run.item_count||(run.coverage_complete&&run.expected_ads!=null)||dayAt(now,timezone)!==budgetDay||now-new Date(run.created_at)>2*3600000)return null;
+    run.item_count==null||(run.coverage_complete&&run.expected_ads!=null)||dayAt(now,timezone)!==budgetDay||now-new Date(run.created_at)>2*3600000)return null;
   const reserved=await atomic(async db=>{
     // The detail and count calls share one reservation. Persist the count POST fence
     // before networking, and retain the accepted run ID for every later read.
     const claim=await db.query(`UPDATE ad_provider_runs SET count_attempted=TRUE,count_state='creating',count_started_at=$2,
       count_next_poll_at=$2,updated_at=$2 WHERE job_id=$1 AND NOT count_attempted AND state='downloading'
-        AND EXISTS (SELECT 1 FROM ad_provider_assets WHERE job_id=$1)
+        AND (EXISTS (SELECT 1 FROM ad_provider_assets WHERE job_id=$1)
+          OR ((item_count=0 OR (item_count=1 AND no_items_reported))
+            AND source_exhausted AND rows_rejected=0 AND NOT coverage_denied
+            AND NOT limit_reached AND usage_usd IS NOT NULL AND usage_usd<max_run_usd))
         AND NOT EXISTS (SELECT 1 FROM ad_provider_assets WHERE job_id=$1 AND payload->>'ad_status' IS DISTINCT FROM 'active')
       RETURNING job_id`,[run.job_id,now]);
     if(!claim.rows.length)return false;
@@ -235,7 +255,9 @@ export async function runProviderTick(pool,sources,{env=process.env,owner,assert
           OR (old.state='start_unknown' AND (
             j.batch_key<>$2 OR old.reconciled_at IS NULL OR old.created_at > $1::timestamptz - INTERVAL '2 hours'
             OR (old.created_at AT TIME ZONE $3)::date >= $4::date))))
-      ORDER BY j.id`,[stamp(),'daily-'+today,timezone,today])).rows;
+      AND (j.batch_key NOT LIKE 'provider-source-recheck-%'
+        OR j.batch_key='provider-source-recheck-'||$4::text||'-'||(j.source_json->>'page_id'))
+      ORDER BY (j.batch_key LIKE 'provider-source-recheck-%'),j.id`,[stamp(),'daily-'+today,timezone,today])).rows;
     const job=eligible.find(j=>ID.test(String(j.source_json?.page_id || '')) && directory.some(s=>s.brand===j.brand && s.page_id===j.source_json.page_id));
     if(!job)return active.length?waiting():{status:'idle'};
     // Both actor calls share the single existing per-page reservation.
@@ -301,6 +323,8 @@ export async function runProviderTick(pool,sources,{env=process.env,owner,assert
     return atomic(async db=>{
       const at=stamp();let rejected=0,expected=run.expected_ads,complete=run.coverage_complete,denied=run.coverage_denied,lastError=run.last_error;
       let summaryComplete=run.source_summary_complete;
+      const noItems=page.offset===0&&page.total===1&&normalized.length===1&&normalized[0].kind==='empty_hint'
+        &&!denied&&!run.limit_reached&&!run.rows_rejected&&!run.rows_imported;
       for(const row of normalized) {
         if(row.expected_count!=null){
           if(expected!=null && expected!==row.expected_count)denied=true;
@@ -312,6 +336,7 @@ export async function runProviderTick(pool,sources,{env=process.env,owner,assert
         if(row.kind==='summary' && row.complete===true)summaryComplete=true;
         if(row.kind==='summary' && row.expected_count>0 && row.complete!==false)complete=true;
         if(row.kind==='summary')continue;
+        if(noItems){lastError=row.error;complete=false;continue;}
         if(row.kind!=='ad' || row.page_id!==String(run.source_json.page_id) || !ID.test(row.ad_id) || !Array.isArray(row.assets) || row.assets.length>1000) {rejected++;lastError=row.error || 'PROVIDER_ITEM_INVALID';denied=true;continue;}
         if(row.ad_status!=='active')denied=true;
         await recordAdStatus(db,{...row,observed_at:run.created_at});
@@ -333,8 +358,8 @@ export async function runProviderTick(pool,sources,{env=process.env,owner,assert
       if(exhausted && summaryComplete && !denied && !run.limit_reached && !run.rows_rejected && !rejected && expected==null && tally.ads>0)
         expected=tally.ads;
       await db.query(`UPDATE ad_provider_runs SET dataset_offset=$2,item_count=$3,expected_ads=$4,rows_imported=rows_imported+$5,
-        rows_rejected=rows_rejected+$6,source_exhausted=$7,coverage_complete=$8,state=$9,last_error=$10,poll_attempts=0,updated_at=$11,next_poll_at=$11,coverage_denied=$12,source_summary_complete=$13,read_failed_at=NULL WHERE job_id=$1`,
-      [run.job_id,offset,page.total,expected,page.count,rejected,exhausted,complete && !denied,exhausted?'downloading':'importing',lastError,at,denied,summaryComplete]);
+        rows_rejected=rows_rejected+$6,source_exhausted=$7,coverage_complete=$8,state=$9,last_error=$10,poll_attempts=0,updated_at=$11,next_poll_at=$11,coverage_denied=$12,source_summary_complete=$13,no_items_reported=$14,read_failed_at=NULL WHERE job_id=$1`,
+      [run.job_id,offset,page.total,expected,page.count,rejected,exhausted,complete && !denied,exhausted?'downloading':'importing',lastError,at,denied,summaryComplete,noItems]);
       return {status:exhausted?'downloading':'importing',job_id:run.job_id,rows_imported:run.rows_imported+page.count,...tally};
     });
   }
@@ -342,15 +367,18 @@ export async function runProviderTick(pool,sources,{env=process.env,owner,assert
     if(typeof persistCapture!=='function' || typeof normalizeImage!=='function')throw new Error('PROVIDER_CAPTURE_HELPER_REQUIRED');
     const countCheck=await verifyMissingTotal(run,{atomic,api,env,now:stamp(),timezone});
     if(countCheck)return countCheck;
-    const deadline=Date.now()+90000;
+    const deadline=Date.now()+90000,throttled=run.last_error==='MEDIA_RATE_LIMITED';
     let processed=0,diagnostics={};
-    for(;processed<3 && Date.now()<deadline-25000;processed++) {
-      const asset=(await pool.query("SELECT * FROM ad_provider_assets WHERE job_id=$1 AND status IN ('pending','retry') AND attempts<3 AND available_at<=$2 ORDER BY asset_key LIMIT 1",[run.job_id,stamp()])).rows[0];
+    for(;processed<(throttled?1:3) && Date.now()<deadline-25000;processed++) {
+      const asset=(await pool.query(`SELECT * FROM ad_provider_assets WHERE job_id=$1 AND status IN ('pending','retry')
+        AND attempts<${mediaAttemptLimitSql} AND available_at<=$2 ORDER BY asset_key LIMIT 1`,[run.job_id,stamp()])).rows[0];
       if(!asset)break;
       // Reserve the attempt before the request. Restarted downloads retain retry accounting.
       await atomic(async db=>{
         const at=stamp();
         await db.query("UPDATE ad_provider_assets SET status='retry',attempts=attempts+1,available_at=$3,updated_at=$4 WHERE job_id=$1 AND asset_key=$2",[run.job_id,asset.asset_key,after(at,60000),at]);
+        // After a 429 resume this source at one request per minute, even across restarts.
+        if(throttled)await db.query('UPDATE ad_provider_runs SET next_poll_at=$2 WHERE job_id=$1',[run.job_id,after(at,60000)]);
       });
       try {
         const image=await api.fetchProviderImage(asset.payload.media,{});
@@ -365,12 +393,16 @@ export async function runProviderTick(pool,sources,{env=process.env,owner,assert
       } catch(error) {
         if(safeCode(error)==='CLOUD_LEASE_LOST')throw error;
         diagnostics={reason:safeCode(error),operation:'media',...providerHttpDiagnostics(error)};
-        const limited=isRate(error),terminal=isAuth(error) || (!limited && asset.attempts>=2) || /(?:URL_INVALID|TYPE_INVALID|TOO_LARGE|INVALID_JPEG|IMAGE_INVALID|DECODE|DIMENSIONS)/.test(safeCode(error));
+        const limited=isRate(error);
+        const unavailable=safeCode(error)==='MEDIA_DOWNLOAD_FAILED'&&[500,502,503,504].includes(error.http_status);
+        const code=limited?'MEDIA_RATE_LIMITED':unavailable?'MEDIA_SERVER_UNAVAILABLE':safeCode(error);
+        const terminal=isAuth(error) || asset.attempts+1>=((limited||unavailable)?MEDIA_TRANSIENT_ATTEMPTS:3) || /(?:URL_INVALID|TYPE_INVALID|TOO_LARGE|INVALID_JPEG|IMAGE_INVALID|DECODE|DIMENSIONS)/.test(code);
         await atomic(async db=>{
-          const at=stamp(),retryAt=after(at,limited?delayFor(error):60000*Math.pow(2,asset.attempts));
-          await db.query('UPDATE ad_provider_assets SET status=$3,last_error=$4,available_at=$5,updated_at=$6 WHERE job_id=$1 AND asset_key=$2',[run.job_id,asset.asset_key,terminal?'error':'retry',safeCode(error),retryAt,at]);
+          const at=stamp(),backoff=60000*2**asset.attempts;
+          const retryAt=after(at,(limited||unavailable)?Math.max(delayFor(error),backoff):backoff);
+          await db.query('UPDATE ad_provider_assets SET status=$3,last_error=$4,available_at=$5,updated_at=$6 WHERE job_id=$1 AND asset_key=$2',[run.job_id,asset.asset_key,terminal?'error':'retry',code,retryAt,at]);
           // A media host restriction pauses this source instead of trying another image/IP immediately.
-          if(limited)await db.query('UPDATE ad_provider_runs SET next_poll_at=$2,last_error=$3,updated_at=$4 WHERE job_id=$1',[run.job_id,retryAt,safeCode(error),at]);
+          if(limited)await db.query('UPDATE ad_provider_runs SET next_poll_at=$2,last_error=$3,updated_at=$4 WHERE job_id=$1',[run.job_id,retryAt,code,at]);
           if(isAuth(error)) {
             await db.query("UPDATE ad_provider_assets SET status='error',last_error='MEDIA_SOURCE_ACCESS_DENIED',updated_at=$2 WHERE job_id=$1 AND status IN ('pending','retry')",[run.job_id,at]);
             await db.query('UPDATE ad_provider_runs SET coverage_denied=TRUE,last_error=$2,updated_at=$3 WHERE job_id=$1',[run.job_id,safeCode(error),at]);
@@ -381,7 +413,8 @@ export async function runProviderTick(pool,sources,{env=process.env,owner,assert
     }
     return atomic(async db=>{
       const at=stamp();
-      await db.query("UPDATE ad_provider_assets SET status='error',last_error=COALESCE(last_error,'MEDIA_RETRY_EXHAUSTED'),updated_at=$2 WHERE job_id=$1 AND status='retry' AND attempts>=3 AND available_at<=$2",[run.job_id,at]);
+      await db.query(`UPDATE ad_provider_assets SET status='error',last_error=COALESCE(last_error,'MEDIA_RETRY_EXHAUSTED'),
+        updated_at=$2 WHERE job_id=$1 AND status='retry' AND attempts>=${mediaAttemptLimitSql} AND available_at<=$2`,[run.job_id,at]);
       return {...await finish(db,run,at),...diagnostics};
     });
   }
@@ -422,6 +455,6 @@ export async function getProviderStatus(pool,{env=process.env,now=new Date()}={}
     runs:runs.rows.map(r=>({job_id:r.job_id,brand:r.brand,page_id:r.page_id,state:r.state,ads:r.ads,assets:r.assets,captured:r.captured,pending:r.pending,missing:r.missing,errors:r.errors,
       rows_imported:r.rows_imported,rows_rejected:r.rows_rejected,source_exhausted:r.source_exhausted,coverage_complete:r.state==='complete'&&r.coverage_complete,limit_reached:r.limit_reached,
       expected_ads:r.expected_ads,list_matches_latest_scan:r.list_matches_latest_scan,
-      count_state:r.count_state,count_last_error:r.count_last_error,created_at:r.created_at,finished_at:r.finished_at,
+      count_state:r.count_state,count_last_error:r.count_last_error,no_items_reported:r.no_items_reported,created_at:r.created_at,finished_at:r.finished_at,
       coverage_reasons:providerCoverageReasons(r,r),last_error:r.last_error,updated_at:r.updated_at}))};
 }

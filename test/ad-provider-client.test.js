@@ -109,6 +109,13 @@ test('independent count reads exactly one summary from a successful count-only r
     return result;
   }
   assert.equal(await count({inputUrl:url,totalCount:4}),4);
+  assert.equal(await count({inputUrl:url,totalCount:0}),0);
+  assert.equal(await count({url,totalCount:0}),0);
+  assert.equal(await count({url,inputUrl:url.replace('CY','ALL'),totalCount:0}),null);
+  assert.equal(await count({url,error:'no_items',errorDescription:'Empty or private data for provided input',totalCount:0}),null);
+  assert.equal(await count({totalCount:0}),null);
+  assert.equal(await count({inputUrl:url.replace('country=CY','country=ALL'),totalCount:0}),null);
+  assert.equal(await count({inputUrl:url,totalCount:0,totalCountIsMinimum:true}),null);
   assert.equal(await count({pageId:source.page_id,totalAds:4}),4);
   assert.equal(await count({pageId:source.page_id,expected_ads:4,coverage_complete:true}),4);
   assert.equal(await count({pageId:source.page_id,expected_ads:4,coverage_complete:false}),null);
@@ -256,4 +263,12 @@ test('media is bounded by streamed size and actual image signature; an unavailab
   let calls=0;
   const result=await fetchProviderImage({...asset,urls:[...asset.urls,'https://scontent.xx.fbcdn.net/smaller.jpg']},{fetcher:async()=>{calls++;return calls===1 ? new Response(null,{status:404}) : new Response(jpeg,{headers:{'content-type':'image/jpeg'}});}});
   assert.deepEqual(result.bytes,jpeg);assert.equal(calls,2);
+});
+
+test('media service-unavailable honors Retry-After before another resolution or retry',async()=>{
+  let requests=0;
+  await assert.rejects(fetchProviderImage({...asset,urls:[...asset.urls,...asset.urls]},{fetcher:async()=>{
+    requests++;return new Response('untrusted body',{status:503,headers:{'retry-after':'180'}});
+  }}),e=>e.code==='MEDIA_DOWNLOAD_FAILED'&&e.http_status===503&&e.retry_after_ms===180000&&!e.message.includes('untrusted'));
+  assert.equal(requests,1);
 });

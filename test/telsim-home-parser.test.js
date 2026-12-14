@@ -67,7 +67,7 @@ test('same-speed WDSL and ADSL variants survive independently when their counter
 
 test('Telsim source revision replaces corrupt baseline silently, then records only genuine changes',async()=>{
   assert.equal(source.revision,2);
-  assert.equal(HOME_INTERNET_SOURCES.find(row=>row.slug==='telsim-redbox').revision,undefined);
+  assert.equal(HOME_INTERNET_SOURCES.find(row=>row.slug==='telsim-redbox').revision,2);
   const db=new PGlite();await db.exec(SCHEMA_SQL);
   const result=products=>({ok:true,products,meta:{},http_status:200,response_ms:1});
   try{

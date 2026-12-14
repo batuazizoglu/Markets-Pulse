@@ -41,6 +41,7 @@ ALTER TABLE ad_provider_runs ADD COLUMN IF NOT EXISTS count_started_at TIMESTAMP
 ALTER TABLE ad_provider_runs ADD COLUMN IF NOT EXISTS count_next_poll_at TIMESTAMPTZ;
 ALTER TABLE ad_provider_runs ADD COLUMN IF NOT EXISTS count_poll_attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE ad_provider_runs ADD COLUMN IF NOT EXISTS count_last_error TEXT;
+ALTER TABLE ad_provider_runs ADD COLUMN IF NOT EXISTS no_items_reported BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE ad_provider_runs ADD COLUMN IF NOT EXISTS source_summary_complete BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE ad_provider_runs ADD COLUMN IF NOT EXISTS reconciled_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_ad_provider_runs_pending ON ad_provider_runs(state,next_poll_at);

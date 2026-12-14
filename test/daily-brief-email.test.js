@@ -170,3 +170,22 @@ test('proved unchanged reappearances are explained without new-offer cards or a 
   assert.match(text,/yeni teklif olarak sayılmadı/);
   assert.doesNotMatch(text,/alan değişikliği|0 pakette|0 yeni/);
 });
+
+test('both daily email formats identify affected catalogues without exposing raw errors, retired sources or shared aliases',()=>{
+  const ctx=context();
+  Object.assign(ctx.sources[0],{name:'Diğer Faturalı Tarifeler',last_status:'error',last_error:'secret-technical-error'});
+  ctx.daily_home.fixed.sources=[{slug:'one',name:'Nethouse',status:'error',captured_at:at},
+    {slug:'two',name:'Alias',catalog_source:'one',status:'error'},{name:'Retired',retired:true},
+    {slug:'three',name:'Healthy',status:'ok',captured_at:at}];
+  ctx.ad_report_data={status:'partial',coverage:[
+    {brand:'KKTCELL',status:'partial',checked_at:at,note:'secret-technical-error'},
+    {brand:'Telsim',status:'ok',checked_at:at}],rows:[]};
+  const html=dailyBriefEmailHtml(ctx),text=dailyBriefPlainText(ctx);
+  for(const body of [load(html)('.brief-coverage').text(),text]){
+    assert.match(body,/GSM \(0\/1\).*Diğer Faturalı Tarifeler/);
+    assert.match(body,/Ev İnterneti \(1\/2\).*Nethouse/);
+    assert.match(body,/Reklam Radarı \(1\/2\).*KKTCELL/);
+    assert.match(body,/Reklam yok sonucuna varılamaz/);
+    assert.doesNotMatch(body,/secret-technical-error|Alias|Retired|Healthy/);
+  }
+});

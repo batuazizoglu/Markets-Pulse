@@ -1,6 +1,6 @@
 # GSM tariff extraction contract
 
-`telsim-dom-v2` validates the three configured KKTC Telsim tariff pages before
+`telsim-dom-v3` validates the three configured KKTC Telsim tariff pages before
 publishing any catalogue changes. Its scope is the existing parser's supported
 GSM card shapes, not every offer on the website.
 
@@ -59,7 +59,15 @@ tracked split-quota card and one validated live counterpart establish continuity
 A missing or ambiguous live counterpart still fails closed. The retired card
 cannot publish a new product or overwrite the live price.
 
-Numeric Red Box cards still use the existing body-derived identity
+On 2026-12-14, the [Satışa Kapalı Tarifeler catalogue](https://www.kktctelsim.com/tr/tarifeler/tarifeler/diger-faturali-tarifeler?menu=satisa-kapali-tarifeler)
+also listed four 5G Red Box cards from Diğer Faturalı. Version 3 inventories
+the 12-month 300 GB, 500 GB and unlimited cards and the 24-month unlimited
+card with its second-year price as `retired-5g-redbox`. Recognition requires a
+matching title, technology, term, allowance, price layout and absence of a
+purchase control. Numeric body observations remain in the whole-page hash
+audit and never create GSM products from the contract term.
+
+Numeric 4.5G Red Box cards still use the existing body-derived identity
 `12 Ay Tarifeye Ek`. The validation guard protects that legacy identity when a
 numeric Red Box card becomes excluded, while allowing the already-untracked
 `Red Box Sınırsız` to coexist. This patch does not migrate historical identities.

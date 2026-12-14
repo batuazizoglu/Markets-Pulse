@@ -1,4 +1,4 @@
-import {adLibraryUrl} from './ad-library-url.js';
+import {adLibraryUrl,sameAdLibraryQuery} from './ad-library-url.js';
 
 const API = 'https://api.apify.com/v2';
 const RUN_ID = /^[A-Za-z0-9]{5,64}$/;
@@ -55,7 +55,7 @@ function httpFailure(status, headers, prefix, ambiguous = false) {
   const diagnostics=providerHttpDiagnostics({http_status:status});
   const code=prefix==='PROVIDER' ? prefix+'_'+(HTTP_CODES[diagnostics.error_category] || 'HTTP_ERROR') :
     [401,403,407].includes(status)?prefix+'_AUTH_FAILED':status===451?prefix+'_ACCESS_DENIED':status===429?prefix+'_RATE_LIMITED':prefix+'_HTTP_ERROR';
-  return failure(code,{...diagnostics,...(status === 429 ? {retry_after_ms:retryDelay(headers?.get?.('retry-after'))} : {}),...(ambiguous ? {ambiguous:true} : {})});
+  return failure(code,{...diagnostics,...(status===429||(prefix==='MEDIA'&&status===503&&headers?.get?.('retry-after')) ? {retry_after_ms:retryDelay(headers?.get?.('retry-after'))} : {}),...(ambiguous ? {ambiguous:true} : {})});
 }
 async function limitedBody(response, maximum, signal) {
   const declared = Number(response.headers?.get?.('content-length'));
@@ -149,14 +149,13 @@ export async function readProviderSourceCount(source,run,{env=process.env,fetche
     (row.totalCountIsMinimum!=null&&row.totalCountIsMinimum!==false)||
     row.adArchiveID||row.adArchiveId||row.ad_id||row.ad_archive_id)return null;
   if([row.pageId,row.pageID,row.page_id].some(id=>id!=null&&String(id)!==String(source.page_id)))return null;
-  if(row.inputUrl!=null){
-    if(typeof row.inputUrl!=='string'||!URL.canParse(row.inputUrl))return null;
-    const expected=new URL(adLibraryUrl(source,{allowKeyword:false})),actual=new URL(row.inputUrl);
-    expected.searchParams.sort();actual.searchParams.sort();
-    if(expected.href!==actual.href)return null;
-  }
+  const urls=[row.inputUrl,row.url].filter(value=>value!=null);
+  if(urls.some(value=>!sameAdLibraryQuery(value,source)))return null;
   const counts=[row.totalCount,row.totalAds,row.adCount,row.expected_ads].filter(value=>value!=null);
   if(!counts.length||!counts.every(value=>Number.isSafeInteger(value)&&value>=0&&value<=2147483647&&value===counts[0]))return null;
+  // A zero can retire the entire page. Require explicit evidence tying it
+  // to this page and its exact active/CY query, even for one-input jobs.
+  if(counts[0]===0&&!urls.length)return null;
   return counts[0];
 }
 export async function getProviderRun(id, {env=process.env,fetcher=fetch} = {}) {
@@ -255,6 +254,7 @@ export async function fetchProviderImage(asset, {fetcher=fetch} = {}) {
           }
         } catch (error) {
           if (['MEDIA_AUTH_FAILED','MEDIA_ACCESS_DENIED','MEDIA_RATE_LIMITED','MEDIA_URL_INVALID','MEDIA_REDIRECT_LIMIT','REQUEST_TIMEOUT'].includes(error?.code)) throw error;
+          if(error?.http_status===503&&error.retry_after_ms)throw failure('MEDIA_DOWNLOAD_FAILED',{...providerHttpDiagnostics(error),retry_after_ms:error.retry_after_ms});
           lastError=failure(error?.code === 'RESPONSE_TOO_LARGE' ? 'MEDIA_TOO_LARGE' : error?.code==='MEDIA_TYPE_INVALID' ? 'MEDIA_TYPE_INVALID' : 'MEDIA_DOWNLOAD_FAILED',providerHttpDiagnostics(error));
         }
       }

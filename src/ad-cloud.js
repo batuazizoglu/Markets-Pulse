@@ -75,6 +75,14 @@ export async function queueProviderHandoff(pool,sources,owner,{env=process.env,n
     const verified=await getMonitoredAdSources(db,verifiedCloudSources(sources));
     const policy=await getAdLifecyclePolicy(db);
     const day=localCloudTime(now,policy.timezone).day;
+    // A recheck belongs only to its original policy day. A ticket left over
+    // after the daily budget ran out must not take tomorrow's daily slot.
+    await db.query(`UPDATE ad_cloud_jobs j SET status='skipped',finished_at=$1,
+      note='Önceki günün başlatılmamış ek kontrolü kapatıldı.'
+      WHERE j.status='queued' AND j.attempts=0 AND j.source_json->>'page_id'=ANY($2::text[])
+        AND substring(j.batch_key FROM '^provider-source-recheck-([0-9]{4}-[0-9]{2}-[0-9]{2})-[0-9]+$') < $3
+        AND NOT EXISTS (SELECT 1 FROM ad_provider_runs r WHERE r.job_id=j.id)`,
+    [now,verified.map(source=>source.page_id),day]);
     // The acquired worker lease proves these unowned browser captures were interrupted.
     // Provider creation fences, accepted runs, captured evidence and spend reservations stay intact.
     const recovered=await db.query(`UPDATE ad_cloud_jobs SET status=CASE WHEN attempts>=3 THEN 'error' ELSE 'retry' END,
@@ -86,26 +94,29 @@ export async function queueProviderHandoff(pool,sources,owner,{env=process.env,n
       // Accepted or ambiguous provider starts must never be duplicated. A credential
       // rejection before a supplier run exists is different: after key rotation it is
       // safe to create one durable, day-scoped recovery job without mutating history.
-      const history=(await db.query(`SELECT p.state,p.run_id,p.last_error,p.finished_at,j.batch_key FROM ad_provider_runs p
+      const history=(await db.query(`SELECT p.state,p.run_id,p.last_error,p.finished_at,p.limit_reached,p.source_exhausted,p.expected_ads,p.no_items_reported,j.batch_key FROM ad_provider_runs p
         JOIN ad_cloud_jobs j ON j.id=p.job_id WHERE j.source_json->>'page_id'=$1
         ORDER BY p.created_at DESC,p.job_id DESC LIMIT 1`,[source.page_id])).rows[0];
       const credentialRetry=history && history.state==='error' && !history.run_id &&
         ['PROVIDER_AUTH_FAILED','PROVIDER_ACCESS_DENIED'].includes(history.last_error);
-      const sourceRetry=history?.state==='partial' && history.finished_at &&
-        history.last_error==='PROVIDER_SOURCE_ERROR' && history.batch_key==='daily-'+day;
+      const sourceRetry=history?.state==='partial' && history.finished_at && history.run_id && history.source_exhausted && !history.limit_reached &&
+        history.batch_key==='daily-'+day && (history.last_error==='PROVIDER_SOURCE_ERROR' ||
+          (history.no_items_reported&&history.last_error==='PROVIDER_COUNT_MISMATCH'&&history.expected_ads>0));
       if(history&&!credentialRetry&&!sourceRetry)continue;
       // A future retry remains the source's existing queue entry; never shorten its wait.
       const queued=await db.query(`SELECT id FROM ad_cloud_jobs WHERE source_json->>'page_id'=$1
         AND status IN ('queued','retry') AND attempts<3 LIMIT 1`,[source.page_id]);
       if(queued.rows.length)continue;
-      const result=await db.query(`INSERT INTO ad_cloud_jobs(batch_key,brand,source_json,note)
-        VALUES($1,$2,$3::jsonb,$4)
+      // Avoid hammering the same failing page, even across a worker restart.
+      const availableAt=sourceRetry?new Date(Math.max(+now,+new Date(history.finished_at)+15*60000)):now;
+      const result=await db.query(`INSERT INTO ad_cloud_jobs(batch_key,brand,source_json,note,available_at)
+        VALUES($1,$2,$3::jsonb,$4,$5)
         ON CONFLICT(batch_key,brand) DO NOTHING RETURNING id`,[
         sourceRetry?'provider-source-recheck-'+day+'-'+source.page_id:
           credentialRetry?'provider-credential-recovery-'+day+'-'+source.page_id:'provider-source-'+source.page_id,
         source.brand,JSON.stringify(source),sourceRetry?'Günlük kontrolde sağlayıcı kaynak hatası bildirdi; kaynak yeniden kontrol edilecek.':credentialRetry
           ?'Sağlayıcı anahtarı yenilendi; ücretli çalışma başlamadan reddedilen aktarım yeniden kuyruğa alındı.'
-          :'Doğrulanmış reklam sayfası ilk sağlayıcı aktarımı için kuyruğa alındı.'
+          :'Doğrulanmış reklam sayfası ilk sağlayıcı aktarımı için kuyruğa alındı.',availableAt
       ]);
       if(result.rows.length)brands.push(source.brand);
     }

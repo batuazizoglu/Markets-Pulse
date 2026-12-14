@@ -61,7 +61,29 @@ later policy-local date and after a two-hour safety window. The original run,
 reservation and evidence stay intact. Only unstarted, superseded daily tickets
 are skipped; manual or same-day retries remain fenced.
 
-A finished daily provider check with a source error gets one additional queue entry for the same monitored page and policy-local day. The worker applies its usual budget and run fences. The original observation and job remain available for audit.
+## Empty or private results and media retries
+
+The 14 December incident affected eight of nine monitored advertiser pages.
+Each of those eight Apify datasets contained a single `no_items` record with
+the requested URL and the message `Empty or private data for provided input`.
+That message alone cannot establish that the advertiser has zero active ads.
+
+- Keep an isolated, exact active/CY query response as `no_items_reported`.
+  It remains unverified until the separate count operation returns an exact
+  integer zero tied to that same URL. A clean empty dataset can use the same
+  verification. Unscoped zeros, different pages, estimates, mixed error rows
+  and failed count calls cannot close these checks.
+- A positive count with missing details remains partial. Queue one extra
+  detail job for that page after at least 15 minutes. Apply the same cooldown
+  to a finished, exhausted daily run with a generic source error. Each such
+  job requires a new reservation within the existing daily limit. Give normal
+  daily jobs priority and skip yesterday's unstarted retries. Preserve the
+  original run, the current day budget ceiling and ambiguous start fences.
+- Only retry missing media. HTTP 429 and temporary CDN errors (500, 502,
+  503 or 504) allow up to five total attempts, spaced by at least 1, 2, 4
+  and 8 minutes. Honor longer Retry-After delays on 429 and 503. A 429 pauses
+  the page, then resumes at one asset per minute. A waiting page frees the
+  worker to process another source. Missing assets keep coverage partial.
 
 ## Rollout verification
 

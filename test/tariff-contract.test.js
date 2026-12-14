@@ -20,7 +20,7 @@ test('known sources parse isolated cards, preserving distinct prices and avoidin
     const parsed=parse(page(`${first}<h2>Numara Taşıma Teklifleri</h2>${second}<footer>Happy Avantajlar İlk 6 ay 100 TL</footer>`),source);
     assert.deepEqual(parsed.cards.map(item=>item.price_try),[999,1099]);
     assert.deepEqual(parsed.cards.map(item=>item.extras_json),[['Aşım Yok'],['Aşım Yok']]);
-    assert.deepEqual(parsed.validation,{contract_version:'telsim-dom-v2',scope:'supported-gsm-card-shapes',candidate_count:2,validated_count:2,excluded:[]});
+    assert.deepEqual(parsed.validation,{contract_version:'telsim-dom-v3',scope:'supported-gsm-card-shapes',candidate_count:2,validated_count:2,excluded:[]});
   }
 });
 
@@ -82,6 +82,48 @@ test('existing numeric Red Box identities remain stable while their body quota a
   const [parsed]=parse(page(item)).cards;
   assert.equal(parsed.name,'12 Ay Tarifeye Ek');assert.equal(parsed.data_gb,200);assert.equal(parsed.price_try,1299);
   rejects(page(item.replace('200 GB</p>','200 GB</p><p>300 GB</p>')));
+});
+
+function archived5g(allowance,price,months=12) {
+  return `<div class="shadow-full"><div class="rounded-t"><div class="text-white text-lg">5G Red Box ${allowance}</div></div><div>
+    <h1 class="text-2xl font-bold">5G</h1><p class="pt-4 text-xl">${months} Ay Tarifeye Ek</p><div class="text-lg">${allowance}</div>
+    ${months===24?'<div class="text-lg w-full pt-3">son 12 ay 2499 TL</div>':''}
+    <div><span class="text-xl">₺</span><h1 class="text-4xl font-extrabold mx-1">${price}</h1> / ay</div>
+    <button>Detayları Göster</button></div></div>`;
+}
+
+test('Diğer Faturalı inventories four retired 5G layouts without selling them as 12 Ay Tarifeye Ek',()=>{
+  const first=archived5g('Sınırsız',1999,24);
+  const rest=archived5g('Sınırsız',1699)+archived5g('300 GB',999)+archived5g('500 GB',1299);
+  const active=card({name:'Red Box 200 GB',data:'4.5G',benefits:'12 Ay Tarifeye Ek</p><p>200 GB',price:'850'});
+  const result=parse(page(active+first+card()+rest),SOURCE_DEFS[2]);
+  assert.equal(result.validation.candidate_count,6);
+  assert.equal(result.validation.validated_count,2);
+  assert.deepEqual(result.validation.excluded.map(x=>[x.name,x.reason]),[
+    ['5G Red Box Sınırsız','retired-5g-redbox'],['5G Red Box Sınırsız','retired-5g-redbox'],
+    ['5G Red Box 300 GB','retired-5g-redbox'],['5G Red Box 500 GB','retired-5g-redbox']
+  ]);
+  assert.deepEqual(result.cards.map(c=>[c.name,c.data_gb,c.price_try,c.extras_json]),[
+    ['12 Ay Tarifeye Ek',200,850,[]],['Super Simple 30',30,999,['Aşım Yok']]
+  ]);
+});
+
+test('5G archive recognition rejects drift, ambiguous data, purchase controls and wrong sources',()=>{
+  const numeric=archived5g('300 GB',999),unlimited=archived5g('Sınırsız',1999,24);
+  for (const broken of [
+    numeric.replace('5G Red Box','Other'),numeric.replace('>5G<','>6G<'),archived5g('400 GB',999),
+    numeric.replace('>300 GB<','>500 GB<'),numeric.replace('>300 GB<','>300 GB</div><div>500 GB<'),
+    numeric.replace('12 Ay','24 Ay'),unlimited.replace('son 12 ay 2499 TL',''),
+    unlimited.replace('2499 TL','??? TL'),unlimited.replace('>Sınırsız<','>300 GB<'),
+    numeric.replace('>999<','>999 veya 1299<'),numeric.replace('₺','€'),
+    numeric.replace('</button>','</button><button>Hemen Başvur</button>'),
+    unlimited.replace('</button>','</button><a>Satın Al</a>'),
+    numeric.replace(/class="[^"]*"/g,'').replace('Detayları Göster','Yeni detay düğmesi')
+  ]) assert.throws(()=>parse(page(card()+broken),SOURCE_DEFS[2]),{code:'TARIFF_CONTRACT_ERROR'});
+  for (const source of SOURCE_DEFS.slice(0,2)) {
+    assert.throws(()=>parse(page(card()+numeric),source),{code:'TARIFF_CONTRACT_ERROR'});
+  }
+  assert.throws(()=>parse(page(numeric+unlimited),SOURCE_DEFS[2]),{code:'TARIFF_CONTRACT_ERROR'});
 });
 
 test('unknown sources, wrong paths and empty pages never become a valid baseline',()=>{

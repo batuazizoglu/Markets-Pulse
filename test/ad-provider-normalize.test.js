@@ -84,3 +84,25 @@ test('the normalizer has no twelve-ad or first-creative truncation',()=>{
   assert.equal(normalized.length,30);assert.equal(normalized.reduce((sum,record)=>sum+record.assets.length,0),450);
   assert.equal(normalized.every(record=>record.kind==='ad'),true);
 });
+
+test('only the exact empty-or-private Apify row for the requested active CY page is an unverified hint',()=>{
+  const url=adLibraryUrl(source);
+  const observed={url,error:'no_items',errorDescription:'Empty or private data for provided input'};
+  const hint=normalizeProviderItem(observed,source);
+  assert.equal(hint.kind,'empty_hint');assert.equal(hint.expected_count,null);assert.equal(hint.complete,null);
+  for(const invalid of [{url:undefined},{url:url.replace('CY','ALL')},{url:url.replace('active&','all&')},
+    {url:url+'&country=ALL'},{url:url.replace(source.page_id,'123456')},{pageID:'999999'},
+    {errorDescription:'Access denied'},{errorDescription:'429'},{totalCount:0},{isResultComplete:true},{adArchiveID:'123456'}]){
+    assert.notEqual(normalizeProviderItem({...observed,...invalid},source).kind,'empty_hint');
+  }
+});
+
+test('zero summaries cannot retire the wrong page or silently change country via the url alias',()=>{
+  const url=adLibraryUrl(source),summary={totalCount:0,isResultComplete:true};
+  for(const scope of [{},{url:adLibraryUrl({page_id:'123456789'})},{url:url.replace('CY','ALL')},
+    {inputUrl:url,url:url.replace('CY','ALL')},{url:123},{pageID:source.page_id,url:'https://example.org/'}]){
+    const result=normalizeProviderItem({...summary,...scope},source);
+    assert.equal(result.complete,false);assert.equal(result.expected_count,null);
+  }
+  assert.equal(normalizeProviderItem({...summary,url},source).complete,true);
+});

@@ -5,6 +5,7 @@ import {SCHEMA_SQL} from '../src/schema.js';
 import {HOME_INTERNET_SOURCES} from '../src/home-internet.js';
 import {localCloudTime,queueCloudReview,persistCloudCapture} from '../src/ad-cloud.js';
 import {runProviderTick,getProviderStatus} from '../src/ad-provider-worker.js';
+import {adLibraryUrl} from '../src/ad-library-url.js';
 import {recordAdStatus} from '../src/ad-live.js';
 
 const env={AD_CAPTURE_PROVIDER:'apify',APIFY_TOKEN:'synthetic-provider-token',APIFY_MAX_RUN_USD:'0.10',APIFY_DAILY_BUDGET_USD:'0.20'};
@@ -319,7 +320,7 @@ test('zero ads requires an explicit complete supplier result, not an empty datas
   try {
     await toDownload(f);assert.equal((await f.tick()).status,'partial');assert.equal((await f.target()).status,'partial');
     await f.db.query("UPDATE ad_provider_runs SET state='importing',source_exhausted=FALSE,dataset_offset=0");
-    f.client.getProviderItems=async()=>({items:[{totalCount:0,isResultComplete:true}],total:1,count:1,offset:0});
+    f.client.getProviderItems=async()=>({items:[{pageID:'164143610515',totalCount:0,isResultComplete:true}],total:1,count:1,offset:0});
     await f.tick();assert.equal((await f.tick()).status,'complete');assert.equal((await f.target()).status,'no_ads');
   } finally {await f.db.close();}
 });
@@ -540,6 +541,62 @@ test('media Retry-After pauses the source and retry attempts survive a replaceme
   } finally {await f.db.close();}
 });
 
+test('media throttling backs off across restarts without repeating actor calls and resumes one image at a time',async()=>{
+  let calls=0;
+  const f=await fixture({
+    getProviderItems:async()=>({items:[{...rawAd('999999',3),isResultComplete:true,totalCount:1}],total:1,count:1,offset:0}),
+    fetchProviderImage:async()=>{
+      calls++;
+      if(calls<=4)throw err('MEDIA_RATE_LIMITED',{http_status:429,retry_after_ms:calls===2?180000:1000});
+      return {bytes:jpeg,mime:'image/jpeg'};
+    }
+  });
+  try{
+    await toDownload(f);
+    const budget=async()=>(await f.db.query('SELECT * FROM ad_provider_budget')).rows;
+    const original=await budget(),observation=(await f.run()).created_at;
+    for(const [index,delay] of [60000,180000,240000,480000].entries()){
+      const paused=await f.tick();
+      assert.equal(paused.pending,3);assert.equal(paused.http_status,429);
+      const now=f.options.now();
+      assert.equal(+(await f.run()).next_poll_at,+now+delay);
+      f.advance(delay-1);
+      assert.equal((await f.tick()).status,'waiting_provider');assert.equal(calls,index+1);
+      f.advance(1);
+    }
+    for(const count of [1,2]){
+      const resumed=await runProviderTick(f.db,HOME_INTERNET_SOURCES,{...f.options});
+      assert.equal(resumed.captured,count);assert.equal(resumed.pending,3-count);
+      f.advance(59999);assert.equal((await f.tick()).status,'waiting_provider');f.advance(1);
+    }
+    assert.equal((await f.tick()).status,'complete');assert.equal(calls,7);
+    assert.equal((await f.run()).last_error,null);
+    assert.equal((await f.db.query('SELECT MAX(attempts) n FROM ad_provider_assets')).rows[0].n,5);
+    assert.deepEqual((await f.db.query('SELECT checked_at FROM ad_live_status')).rows[0].checked_at,observation);
+    assert.deepEqual(await budget(),original);assert.equal(f.stats().starts,1);assert.equal(f.stats().polls,1);
+  }finally{await f.db.close();}
+});
+
+test('persistent media throttling has a hard stop, leaves coverage partial and never restarts the actor',async()=>{
+  let calls=0;
+  const f=await fixture({
+    getProviderItems:async()=>({items:[{...rawAd(),isResultComplete:true,totalCount:1}],total:1,count:1,offset:0}),
+    fetchProviderImage:async()=>{calls++;throw err('MEDIA_RATE_LIMITED',{http_status:429});}
+  });
+  try{
+    await toDownload(f);
+    for(const delay of [60000,120000,240000,480000]){
+      assert.equal((await f.tick()).pending,1);f.advance(delay);
+    }
+    const result=await f.tick();
+    assert.equal(result.status,'partial');assert.equal(result.errors,1);assert.equal(result.coverage_complete,false);
+    assert.ok(result.coverage_reasons.includes('media_missing'));
+    assert.equal((await f.run()).last_error,'MEDIA_RATE_LIMITED');
+    f.advance(86400000);assert.equal((await f.tick()).status,'idle');
+    assert.equal(calls,5);assert.equal(f.stats().starts,1);
+  }finally{await f.db.close();}
+});
+
 test('media access denial stops further asset requests while decode errors become visible errors',async()=>{
   let calls=0;
   const f=await fixture({getProviderItems:async()=>({items:[rawAd('999999',3)],total:1,count:1,offset:0}),fetchProviderImage:async()=>{calls++;throw err('MEDIA_AUTH_FAILED',{http_status:403});}});
@@ -618,4 +675,127 @@ test('network media failures consume at most three attempts and become explicit 
     assert.equal((await f.db.query('SELECT attempts FROM ad_provider_assets')).rows[0].attempts,3);
     await f.tick();assert.equal(calls,3);
   } finally {await f.db.close();}
+});
+
+test('only an independent exact zero can confirm a clean empty scan, rejected rows stay partial',async()=>{
+  for(const scenario of ['empty','positive','source_error']){
+    let calls=0;
+    const items=scenario==='source_error'?[{error:'source temporarily unavailable'}]:[];
+    const f=await fixture({
+      getProviderItems:async()=>({items,count:items.length,offset:0,total:items.length}),
+      startProviderCountRun:async()=>{calls++;return {id:'count12345',status:'RUNNING'};},
+      getProviderRun:async id=>({id,status:'SUCCEEDED',defaultDatasetId:'dataset12345',usageTotalUsd:0.001}),
+      readProviderSourceCount:async()=>scenario==='positive'?3:0
+    });
+    try{
+      await recordAdStatus(f.db,{page_id:'164143610515',ad_id:'888888',ad_status:'active',observed_at:new Date(+f.options.now()-3600000)});
+      await toDownload(f);
+      if(scenario!=='source_error'){
+        assert.equal((await f.tick()).status,'verifying_count');f.advance(15000);
+        assert.equal((await f.tick()).count_state,'importing');
+        await f.tick();
+      }
+      const confirmed=scenario==='empty';
+      assert.equal((await f.tick()).status,confirmed?'complete':'partial');
+      assert.equal((await f.target()).status,confirmed?'no_ads':'partial');
+      assert.equal((await f.db.query('SELECT ad_status FROM ad_live_status')).rows[0].ad_status,confirmed?'inactive':'active');
+      assert.equal(calls,scenario==='source_error'?0:1);
+    }finally{await f.db.close()}
+  }
+});
+
+test('a provider-source recheck cannot preempt a daily page or consume a later day budget',async()=>{
+  const f=await fixture();
+  try{
+    const day=localCloudTime(f.options.now()).day;
+    await f.db.query("UPDATE ad_cloud_jobs SET batch_key=$1 WHERE brand='Telsim'",['provider-source-recheck-'+day+'-164143610515']);
+    // Match the database eligibility cutoff to the worker's frozen clock.
+    await f.db.query("INSERT INTO ad_cloud_jobs(batch_key,brand,source_json,available_at) SELECT $1,brand,source_json,$2 FROM ad_cloud_jobs WHERE brand='GNÇ Kıbrıs'",['daily-'+day,f.options.now()]);
+    assert.equal((await f.tick()).status,'running');
+    assert.equal((await f.target()).attempts,0);
+    await f.db.query("UPDATE ad_provider_runs SET state='complete'");
+    f.advance(86400000);
+    assert.equal((await f.tick()).status,'idle');
+    assert.equal(f.stats().starts,1);
+  }finally{await f.db.close()}
+});
+
+test('an isolated Apify no_items is ambiguous until an exact second result, mixed or rejected rows never qualify',async()=>{
+  const source={page_id:'164143610515'};
+  const noItems={url:adLibraryUrl(source),error:'no_items',errorDescription:'Empty or private data for provided input'};
+  for(const scenario of ['zero','positive','unconfirmed','mixed','other_filter']){
+    let calls=0;
+    const items=scenario==='mixed'?[noItems,rawAd()]:scenario==='other_filter'?[{...noItems,url:noItems.url.replace('CY','ALL')}]:[noItems];
+    const eligible=items.length===1&&scenario!=='other_filter';
+    const f=await fixture({
+      getProviderItems:async()=>({items,count:items.length,offset:0,total:items.length}),
+      startProviderCountRun:async(s,options)=>{
+        assert.equal(s.page_id,source.page_id);assert.equal(options.maxUsd,0.02);
+        calls++;return {id:'count12345',status:'RUNNING'};
+      },
+      getProviderRun:async id=>({id,status:'SUCCEEDED',defaultDatasetId:id==='count12345'?'countdata':'dataset12345',usageTotalUsd:0.001}),
+      readProviderSourceCount:async()=>scenario==='positive'?4:scenario==='unconfirmed'?null:0
+    });
+    try{
+      await recordAdStatus(f.db,{...source,ad_id:'888888',ad_status:'active',observed_at:new Date(+f.options.now()-3600000)});
+      const status=async()=>(await f.db.query("SELECT ad_status FROM ad_live_status WHERE ad_id='888888'")).rows[0].ad_status;
+      await toDownload(f);
+      const original=await f.run();
+      assert.equal(original.coverage_complete,false);
+      assert.equal(original.no_items_reported,eligible);
+      assert.equal(original.expected_ads,null);
+      if(eligible){
+        assert.equal(original.last_error,'PROVIDER_SOURCE_NO_ITEMS');
+        assert.equal((await f.tick()).status,'verifying_count');f.advance(15000);
+        assert.equal((await f.tick()).count_state,'importing');
+        assert.equal(await status(),'active');
+        const result=await f.tick();
+        if(result.status==='verifying_count')await f.tick();
+      }else await f.tick();
+      const final=await f.run();
+      assert.equal(final.state,scenario==='zero'?'complete':'partial');
+      assert.equal((await f.target()).status,scenario==='zero'?'no_ads':'partial');
+      if(scenario==='positive')assert.equal(final.last_error,'PROVIDER_COUNT_MISMATCH');
+      assert.equal(await status(),scenario==='zero'?'inactive':'active');
+      assert.equal(calls,eligible?1:0);
+      assert.equal(Number((await f.db.query('SELECT reserved_usd FROM ad_provider_budget')).rows[0].reserved_usd),0.10);
+    }finally{await f.db.close()}
+  }
+});
+
+test('Telsim CDN server failures retry the missing creative only, without new provider work',async()=>{
+  let calls=0;
+  const f=await fixture({
+    getProviderItems:async()=>({items:[{...rawAd('999999',2),isResultComplete:true,totalCount:1}],total:1,count:1,offset:0}),
+    fetchProviderImage:async()=>{
+      calls++;
+      if(calls===1||calls===3||calls===4)throw err('MEDIA_DOWNLOAD_FAILED',{http_status:500});
+      return {bytes:jpeg,mime:'image/jpeg'};
+    }
+  });
+  try{
+    await toDownload(f);
+    for(const wait of [60000,120000,240000]){
+      const tick=await f.tick();
+      assert.equal(tick.captured,1);assert.equal(tick.pending,1);assert.equal(tick.http_status,500);
+      f.advance(wait);
+    }
+    const last=await f.tick();
+    assert.equal(last.status,'complete');assert.equal(last.captured,2);
+    assert.deepEqual((await f.db.query('SELECT attempts FROM ad_provider_assets ORDER BY attempts')).rows,[{attempts:1},{attempts:4}]);
+    assert.equal(f.stats().starts,1);assert.equal(calls,5);
+  }finally{await f.db.close()}
+});
+
+test('a last image waiting for a 503 Retry-After leaves the provider worker available',async()=>{
+  const f=await fixture({fetchProviderImage:async()=>{throw err('MEDIA_DOWNLOAD_FAILED',{http_status:503,retry_after_ms:300000})}});
+  try{
+    await toDownload(f);
+    assert.equal((await f.tick()).pending,1);
+    assert.equal(+(await f.run()).next_poll_at,+f.options.now()+300000);
+    assert.equal((await f.tick()).status,'waiting_provider');
+    await f.db.query("UPDATE ad_cloud_jobs SET status='queued' WHERE brand='GNÇ Kıbrıs'");
+    assert.equal((await f.tick()).status,'running');
+    assert.equal(f.stats().starts,2);
+  }finally{await f.db.close()}
 });
