@@ -95,8 +95,8 @@ function homeBodyHtml(ctx){
   const tcBest=bestValue(turkcell),rivalBest=bestValue(competitors);
   const sbCheap=cheapest(superbox),rbCheap=cheapest(redbox);
   const kpis=isFwa?[
-    ['Superbox',superbox.length+' SKU','KKTCELL 4.5G FWA'],
-    ['Red Box',redbox.length+' SKU','Telsim 5G FWA'],
+    ['Superbox',superbox.length+' SKU','KKTCELL FWA'],
+    ['Red Box',redbox.length+' SKU','Telsim FWA'],
     ['En Uygun Superbox',sbCheap?money(sbCheap.effective_monthly_try):'—',sbCheap?.name||'Veri bekleniyor'],
     ['En Uygun Red Box',rbCheap?money(rbCheap.effective_monthly_try):'—',rbCheap?.name||'Veri bekleniyor']
   ]:[
@@ -140,7 +140,7 @@ function homeBodyHtml(ctx){
 function dailyHomeSummaryHtml(ctx){
   const d=ctx.daily_home;if(!d)return '';
   const fixed=d.fixed||{},fwa=d.fwa||{};
-  const fp=fixed.products||[],fw=fwa.products||[];
+  const fp=(fixed.products||[]).filter(p=>!p.stale),fw=(fwa.products||[]).filter(p=>!p.stale);
   const turkcell=fp.filter(x=>x.provider==='Turkcell Ev İnterneti');
   const rivals=fp.filter(x=>x.provider!=='Turkcell Ev İnterneti');
   const superbox=fw.filter(x=>x.brand==='Superbox');

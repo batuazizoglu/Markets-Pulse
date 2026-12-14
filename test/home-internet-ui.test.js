@@ -6,11 +6,12 @@ import {validateObservation} from '../src/social-watch.js';
 import {HOME_INTERNET_SOURCES,marketPayload} from '../src/home-internet.js';
 import {normalizeOffer} from '../src/isp-economics.js';
 
-async function fixture(campaigns=[]){
+async function fixture(campaigns=[],configure=()=>{}){
   const source=HOME_INTERNET_SOURCES.find(x=>x.slug==='kibrisonline-home');
   const products=Array.from({length:5},(_,i)=>normalizeOffer({source_slug:source.slug,provider:source.provider,name:i===0?'<img src=x onerror=alert(1)>':'Plan '+i,technology:'WDSL',duration_months:12,bonus_months:2,total_price_try:1000+i*100,speed_down_mbps:10+i,product_key:'plan'+i,source_url:source.url}));
   const data=marketPayload([{source_slug:source.slug,captured_at:new Date().toISOString(),status:'ok',parsed_count:5,payload_json:products,source_meta_json:{parser_version:'home-isp-2'}}],[]);
   data.campaigns=campaigns;
+  configure(data);
   const dom=new JSDOM('<main class="shell"></main>',{url:'https://marketspulse.cloud/#home',runScripts:'outside-only'});
   dom.window.fetch=async url=>({ok:true,json:async()=>url.includes('social-observations')?{rows:[{id:1,brand:'Telsim',kind:'ad',source_url:'https://www.facebook.com/kktctelsim',note:'<script>alert(1)</script>',created_at:new Date().toISOString()}]}:data});
   dom.window.MarketPulseAccess={ready:Promise.resolve({role:'admin'}),isAdmin:()=>true};
@@ -33,6 +34,50 @@ test('home views expose comparison, all BTHK companies and last source panel',as
     assert.equal(d.querySelectorAll('.hi-comparison thead th').length,5);
     assert.match(d.querySelector('#hiCompareResult').textContent,/otomatik eşdeğerlik/);
     d.querySelector('[data-clear-selection]').click();assert.equal(d.querySelector('#hiSelectedCount').textContent,'');
+  }finally{dom.window.close()}
+});
+test('tracked sources and provider choices omit archives and shared aliases without hiding history or companies',async()=>{
+  const dom=await fixture([],data=>{
+    data.changes=[{id:1,source_slug:'goldsurf-home',product_family:'fixed',provider:'Gold Surf',product_name:'Gold 10',
+      change_type:'field_changed',field_name:'Aylık Ücret',old_value:'950',new_value:'990',detected_at:data.generated_at}];
+  });
+  try{
+    const d=dom.window.document;
+    const active=HOME_INTERNET_SOURCES.filter(s=>!s.retired&&!s.catalog_source);
+    assert.equal(d.querySelector('#hiSourceCount').textContent,active.length+' kaynak');
+    assert.deepEqual([...d.querySelectorAll('#hiSources .hi-source b a')].map(a=>a.href),active.map(s=>s.url));
+    const providers=[...d.querySelectorAll('#hiProvider option')].map(o=>o.value);
+    assert.deepEqual(new Set(providers),new Set(['Tümü',...active.map(s=>s.provider)]));
+    assert.match(d.querySelector('#hiChangeProvider').textContent,/Gold Surf/);
+    assert.match(d.querySelector('#hiChanges').textContent,/Gold 10/);
+    assert.match(d.querySelector('#hiSocialCards').textContent,/Gold Surf/);
+    const row=[...d.querySelectorAll('#hiCompanies tr')].find(row=>row.textContent.includes('Gold Surf Internet Ltd.'));
+    assert.ok(row.querySelector('a[href="https://www.gold-surf.com/"]'));
+    assert.equal(row.querySelector('.hi-source-links a'),null);
+    assert.match(d.querySelector('#hiCompanies').textContent,/Vodafone Evde • Sabit Genişbant/);
+    assert.doesNotMatch(d.querySelector('#hiCompanies').textContent,/Özgür Paketler/);
+  }finally{dom.window.close()}
+});
+test('Superbox detail link uses only its own page result and handles missing checks',async()=>{
+  let source;
+  const dom=await fixture([],data=>{source=data.sources.find(s=>s.slug==='lifecell-digital-superbox')});
+  try{
+    const d=dom.window.document;
+    const detail=()=>d.querySelector('#hiSources a[href="'+source.detail_url+'"]');
+    assert.match(detail().textContent,/5G Evinde paket detayı/);
+    assert.match(detail().parentElement.textContent,/Kontrol bekleniyor/);
+    const row=detail().closest('.hi-source');
+    assert.equal(row.querySelector('b a').href,source.url);
+    source.meta.pages=[{url:source.url,ok:true,count:5},{url:source.detail_url,ok:false,http_status:503}];
+    await dom.window.HomeInternetUI.load();
+    assert.match(detail().parentElement.textContent,/Doğrulanamadı \(HTTP 503\)/);
+    assert.match(detail().closest('.hi-source').textContent,/Tanıtım sayfası · Doğrulandı · 5 teklif/);
+    source.meta.pages=[{url:source.detail_url,ok:true,count:2},{url:source.url,ok:false}];
+    await dom.window.HomeInternetUI.load();
+    assert.match(detail().parentElement.textContent,/Doğrulandı · 2 teklif/);
+    source.meta.pages=[{url:source.url,ok:true,count:5}];
+    await dom.window.HomeInternetUI.load();
+    assert.match(detail().parentElement.textContent,/Kontrol bekleniyor/);
   }finally{dom.window.close()}
 });
 test('social view distinguishes brand search, manual notes and separate visual analysis',async()=>{

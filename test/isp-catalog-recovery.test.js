@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {HOME_INTERNET_SOURCES,fetchSource,parserFor} from '../src/home-internet.js';
+import {PGlite} from '@electric-sql/pglite';
+import {HOME_INTERNET_SOURCES,fetchSource,getHomeInternetMarket,parserFor,scanHomeInternet} from '../src/home-internet.js';
+import {SCHEMA_SQL} from '../src/schema.js';
 
 const source=slug=>HOME_INTERNET_SOURCES.find(s=>s.slug===slug);
 const parse=(slug,html)=>parserFor(source(slug),html).products;
@@ -85,16 +87,18 @@ test('Gold Surf and PrimeNet require valid catalogue content after an availabili
     }
   }
 });
-test('Recovery keeps all incident sources tracked and limits alternative addresses to official HTTPS pages',()=>{
+const archivedPages=['airmax-home','cyprus-sky-home','goldsurf-home','longnet-home','primenet-home','primenet-business'];
+test('unavailable fixed pages stay registered with official URLs while Nethouse remains monitored',()=>{
   const paths={
     'primenet-home':'https://www.primenet.com.tr/bireysel-internet-cozumleri',
     'primenet-business':'https://www.primenet.com.tr/kurumsal-internet-cozumleri',
     'nethouse-home':'https://nethouse.net/paketler'
   };
   for(const [slug,url] of Object.entries(paths))assert.equal(source(slug).url,url);
-  for(const slug of ['goldsurf-home','longnet-home','primenet-home','primenet-business','airmax-home','cyprus-sky-home','nethouse-home']){
+  assert.deepEqual(HOME_INTERNET_SOURCES.filter(s=>s.retired).map(s=>s.slug).sort(),[...archivedPages,'multimax-ozgur'].sort());
+  for(const slug of [...archivedPages,'nethouse-home']){
     const s=source(slug);
-    assert.ok(!s.retired&&!s.catalog_source);
+    assert.ok(!s.catalog_source);
     for(const url of s.fallback_urls||[]){
       const alternate=new URL(url);
       assert.equal(alternate.protocol,'https:');
@@ -103,4 +107,35 @@ test('Recovery keeps all incident sources tracked and limits alternative address
   }
   assert.equal(source('nethouse-home').revision,2);
   assert.equal(source('goldsurf-home').revision,2);
+});
+
+test('retiring fixed pages skips collection and keeps past changes, company and social records',async()=>{
+  const db=new PGlite();
+  try{
+    await db.exec(SCHEMA_SQL);
+    // Reproduce two successful observations before the page was archived.
+    const previous={...source('goldsurf-home'),retired:false};
+    for(const price of ['950','990']){
+      const products=parse(previous.slug,gold.replace('₺950','₺'+price));
+      await scanHomeInternet(db,{sources:[previous],fetcher:async()=>({ok:true,products})});
+    }
+    const calls=[];
+    await scanHomeInternet(db,{sources:[...archivedPages.map(source),source('nethouse-home')],fetcher:async s=>{
+      calls.push(s.slug);
+      return {ok:true,products:parse(s.slug,catalogue(1,net))};
+    }});
+    assert.deepEqual(calls,['nethouse-home']);
+    const market=await getHomeInternetMarket(db,{now:new Date(Date.now()+1000)});
+    assert.deepEqual(market.products.map(p=>p.source_slug),['nethouse-home']);
+    assert.ok(market.changes.length>0);
+    assert.ok(market.changes.every(c=>c.source_slug===previous.slug&&c.change_type==='field_changed'));
+    for(const slug of archivedPages){
+      const page=market.sources.find(s=>s.slug===slug);
+      assert.equal(page.status,'archived');
+      assert.equal(page.error,null);
+      assert.equal(market.companies.find(c=>c.id===page.company_ids[0]).status,'archived');
+      assert.ok(market.social.some(s=>s.brand===page.provider));
+    }
+    assert.equal(market.social.find(s=>s.brand==='Gold Surf').facebook,'https://www.facebook.com/goldsurf/');
+  }finally{await db.close()}
 });

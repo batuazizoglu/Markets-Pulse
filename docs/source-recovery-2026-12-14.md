@@ -5,28 +5,41 @@ The 08:00 KKTC brief was delivered. One of three GSM sources and eleven of
 were fixed internet catalogues and three were Superbox or Red Box catalogues.
 Shared and retired sources are excluded from these totals.
 
+## Revised internet monitoring scope
+
+The afternoon check had 44 successful independent catalogues out of 53.
+The revised schedule includes **44 fixed and 3 FWA catalogues**. Airmax,
+Cyprus Sky, Gold Surf, Longnet, PrimeNet residential and PrimeNet business
+are archived. Two shared catalogues and the previous Multimax archive are
+also excluded from coverage. Keep their historical scans, changes, company
+directory and social accounts. Archiving must never create a removal event.
+
+Use [Lifecell packages](https://www.lifecelldigital.com/paketler) once for
+fixed broadband. Attribute its offers to both Lifecell and KKTCELL. Ignore
+Superbox cards in the fixed view. Use the [Lifecell Superbox page](https://www.lifecelldigital.com/superbox-nedir)
+and [5G Evinde details](https://www.lifecelldigital.com/paketler/superbox-5g-evinde)
+as two required checks for one Lifecell FWA catalogue. Each check has an entry
+in `source_meta_json.pages`. A landing page may certify its link to the exact
+detail page without quoting prices. The detail page must yield priced tiers.
+An incomplete read or conflicting prices leave the catalogue unverified.
+The first successful read of each revised Lifecell catalogue establishes a
+baseline without comparing it to the old filtered pages.
+
 ## Release verification
 
 - Validate the [Telsim tariff inventory](tariff-validation-contract.md). The
   four retired 5G Red Box cards on Diğer Faturalı must not interrupt collection
   or create GSM offers. At inspection the page had 185 physical cards.
 - Check [Nethouse](https://nethouse.net/paketler) against its own published
-  total and each card's paid term. Check the [Gold Surf](https://gold-surf.com/index.html)
-  WDSL and ADSL tables, including free months and published totals. Reject
-  conflicting or incomplete prices.
+  total and each card's paid term.
 - Compare [Telsim Red Box](https://www.kktctelsim.com/tr/servisler/super-5g/5g-teknolojisi/super-5g-red-box)
   mobile and desktop duplicates and exclude JetBox. Verify the four
   [KKTCELL Superbox](https://www.kktcell.com/superbox-nedir) offers against
-  their own price IDs. Verify Lifecell Digital's selected infrastructure,
-  populated cards and prices before accepting the dynamic catalogue.
-- Nethouse, Gold Surf and Red Box each take one new baseline on the first
-  successful read. Existing rows remain intact. Later comparable observations
-  generate price changes normally.
-- Recheck both PrimeNet pages, Gold Surf and Longnet from the production
-  network. A backup URL must be a configured official HTTPS equivalent. TLS,
-  domain and content checks still apply. The last production failures for
-  Airmax and Cyprus Sky were connection refusal and missing DNS respectively.
-  Keep both sources tracked and report failures while they remain unreachable.
+  their own price IDs. Compare Lifecell's rendered speed options, commitment
+  periods and monthly or prepaid prices with the recorded catalogue. Verify
+  that the admin panel counts a single Lifecell FWA source and shows the
+  state of the package detail alongside it. The official KKTCELL page remains
+  an independent check.
 - Verify all nine [monitored ad pages](ad-scan-reliability.md) after the next
   scheduled run. The Xrealnet exclusion is specific to ad tracking. Telsim
   returned nine ads with 16 of 20 media items stored at the incident check.

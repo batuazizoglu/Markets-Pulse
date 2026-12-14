@@ -1,8 +1,8 @@
 // Read-only catalog verification against configured official sources.
 // Optional ISP_AUDIT_SOURCES=slug,slug narrows the run. No applications or messages are submitted.
-import {HOME_INTERNET_SOURCES,fetchSource,closeHomeInternetBrowser} from '../src/home-internet.js';
+import {HOME_INTERNET_SOURCES,isMonitoredHomeSource,fetchSource,closeHomeInternetBrowser} from '../src/home-internet.js';
 const chosen=process.env.ISP_AUDIT_SOURCES?.split(',').filter(Boolean);
-const pending=HOME_INTERNET_SOURCES.filter(s=>!chosen||chosen.includes(s.slug)),results=[];
+const pending=HOME_INTERNET_SOURCES.filter(isMonitoredHomeSource).filter(s=>!chosen||chosen.includes(s.slug)),results=[];
 async function worker(){while(pending.length){const s=pending.shift(),r=await fetchSource(s);
 const summary={slug:s.slug,provider:s.provider,company_ids:s.company_ids,status:r.status,error:r.error,count:r.products.length,
  campaigns:r.meta?.campaigns?.map(({name,availability,expires_at})=>({name,availability,expires_at})),

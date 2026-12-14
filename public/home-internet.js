@@ -258,13 +258,36 @@ function renderChanges(){
   $('home-internet-section').querySelectorAll('[data-hi-days]').forEach(b=>{const active=Number(b.dataset.hiDays)===state.days;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active))});
 }
 async function selectDays(days){if(state.scanning||![7,30,90].includes(days)||days===state.days)return;state.days=days;resetChangeLimits();return load()}
-function renderCoverage(){
+const isArchived=s=>s.retired||s.status==='archived';
+const isMonitored=s=>!isArchived(s)&&!s.catalog_source&&s.status!=='shared';
+function pageStatus(s,url){
+  const pages=s.meta?.pages;
+  const page=Array.isArray(pages)?pages.find(p=>p?.url===url):null;
+  let status='Kontrol bekleniyor';
+  if(page?.ok===true)status=page.linked&&!page.count?'Detay bağlantısı doğrulandı':'Doğrulandı'+(Number.isInteger(page.count)?' · '+num(page.count)+' teklif':'');
+  if(page?.ok===false)status='Doğrulanamadı'+(Number.isInteger(page.http_status)&&page.http_status>=400?' (HTTP '+page.http_status+')':'');
+  return status;
+}
+function detailLink(s){
+  if(!s.detail_url)return '';
+  return '<small>Tanıtım sayfası · '+pageStatus(s,s.url)+'</small>'+
+    '<small>'+link(s.detail_url,'5G Evinde paket detayı')+' · '+pageStatus(s,s.detail_url)+'</small>';
+}
+function sourceRow(s){
+  const count=s.status!=='ok'?'Sayı doğrulanamadı':s.kind==='campaigns'?num(s.campaign_count||0)+' kampanya':num(s.parsed_count)+' teklif';
+  return '<div class="hi-source"><div><b>'+link(s.url,s.name)+'</b><small>'+esc(s.ownership_group||'')+'</small>'+
+    (s.coverage_note?'<small>'+esc(s.coverage_note)+'</small>':'')+detailLink(s)+
+    (s.error?'<small class="hi-source-error">'+esc(s.error)+'</small>':'')+
+    '</div><div class="hi-source-meta"><span class="status '+(s.status==='ok'?'ok':'warn')+'">'+esc(statusText[s.status]||s.status)+'</span>'+
+    '<small>'+count+(s.retained_count?' • '+num(s.retained_count)+' eski kayıt korunuyor':'')+'</small><small>'+dt(s.captured_at)+'</small></div></div>';
+}
+function renderCoverage(monitored){
   if(!isAdmin()||!$('hiCompanies'))return;
   const companies=state.data.companies||[];$('hiCoverageCount').textContent=companies.length+' şirket';
   $('hiScopeNote').innerHTML=esc(state.data.scope?.note||'')+' '+link(state.data.scope?.report_url,'BTHK raporu')+' • '+link(state.data.scope?.directory_url,'Resmî firma rehberi');
-  $('hiCompanies').innerHTML=companies.map(c=>'<tr><td><b>'+esc(c.legal_name)+'</b><small>'+esc(c.brands.join(' • '))+'</small></td><td>'+ (c.website?link(c.website,'Web sitesi'):'Site doğrulanamadı')+'<div class="hi-source-links">'+c.sources.map(s=>link(s.url,s.name)).join('<br>')+'</div></td><td><span class="status '+(['tracked','partial'].includes(c.status)?'ok':'warn')+'">'+esc(statusText[c.status]||c.status)+'</span></td><td>'+num(c.current_products)+' güncel<br><small>'+num(c.priced_products)+' fiyatlı</small></td></tr>').join('');
-  $('hiSourceCount').textContent=state.data.sources.length+' kaynak';
-  $('hiSources').innerHTML=state.data.sources.map(s=>'<div class="hi-source"><div><b>'+link(s.url,s.name)+'</b><small>'+esc(s.ownership_group||'')+'</small>'+(s.coverage_note?'<small>'+esc(s.coverage_note)+'</small>':'')+(s.error?'<small class="hi-source-error">'+esc(s.error)+'</small>':'')+'</div><div class="hi-source-meta"><span class="status '+(['ok','shared'].includes(s.status)?'ok':'warn')+'">'+esc(statusText[s.status]||s.status)+'</span><small>'+(s.retired?'Güncel katalogda yok':s.catalog_source?num(s.shared_count||0)+' ortak teklif • tekrar sayılmaz':s.kind==='campaigns'?num(s.campaign_count||0)+' kampanya':num(s.parsed_count)+' teklif')+(s.retained_count?' • '+s.retained_count+' eski kayıt korunuyor':'')+'</small><small>'+dt(s.captured_at)+'</small></div></div>').join('');
+  $('hiCompanies').innerHTML=companies.map(c=>'<tr><td><b>'+esc(c.legal_name)+'</b><small>'+esc(c.brands.join(' • '))+'</small></td><td>'+ (c.website?link(c.website,'Web sitesi'):'Site doğrulanamadı')+'<div class="hi-source-links">'+c.sources.filter(s=>!isArchived(s)).map(s=>link(s.url,s.name)).join('<br>')+'</div></td><td><span class="status '+(['tracked','partial'].includes(c.status)?'ok':'warn')+'">'+esc(statusText[c.status]||c.status)+'</span></td><td>'+num(c.current_products)+' güncel<br><small>'+num(c.priced_products)+' fiyatlı</small></td></tr>').join('');
+  $('hiSourceCount').textContent=monitored.length+' kaynak';
+  $('hiSources').innerHTML=monitored.map(sourceRow).join('');
 }
 function renderCampaigns(){
   const rows=state.data.campaigns||[],labels={active:'Aktif',expired:'Süresi doldu',unconfirmed:'Geçerlilik teyidi gerekli'};
@@ -272,9 +295,10 @@ function renderCampaigns(){
   $('hiCampaignCount').textContent=rows.length+' kayıt • '+rows.filter(c=>c.availability==='active'&&!c.stale).length+' güncel aktif';
   $('hiCampaigns').innerHTML=rows.map(c=>'<details class="hi-note"><summary><b>'+esc(c.provider+' • '+c.name)+'</b> <span class="status '+(c.availability==='active'&&!c.stale?'ok':'warn')+'">'+esc(c.stale?'Son doğrulanmış • '+(labels[c.availability]||''):labels[c.availability]||'Geçerlilik teyidi gerekli')+'</span></summary><p>'+esc(c.campaign_text)+'</p><small>'+(c.expires_at?'Bitiş: '+esc(c.expires_at)+' • ':'')+'Son kontrol: '+dt(c.verified_at)+'</small> '+link(c.url||c.source_url,'Kampanya kaynağı')+'</details>').join('')||'<p class="hi-help">Henüz yayımlanmış kampanya yok.</p>';
 }
-function populateFilters(){
+function populateFilters(monitored){
   const fam=state.data.products.filter(x=>(x.product_family||'fixed')===state.family);
-  const providers=[...new Set([...(state.data.sources||[]).map(x=>x.provider),...fam.map(x=>x.provider)])].sort((a,b)=>a.localeCompare(b,'tr'));
+  const providers=[...new Set([...monitored,...fam].map(x=>x.provider).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'tr'));
+  if(!providers.includes(state.provider))state.provider='Tümü';
   $('hiProvider').innerHTML='<option>Tümü</option>'+providers.map(x=>'<option>'+esc(x)+'</option>').join('');$('hiProvider').value=state.provider;
   $('hiTech').innerHTML='<option>Tümü</option>'+[...new Set(fam.map(x=>x.technology).filter(Boolean))].sort().map(x=>'<option>'+esc(x)+'</option>').join('');$('hiTech').value=state.tech;
 }
@@ -309,9 +333,10 @@ function render(){
   if(!state.data)return;
   const keys=new Set(state.data.products.map(x=>x.product_key));state.selected=new Set([...state.selected].filter(k=>keys.has(k)));
   $('home-internet-section').querySelectorAll('[data-family]').forEach(b=>{b.classList.toggle('active',b.dataset.family===state.family);b.setAttribute('aria-pressed',String(b.dataset.family===state.family))});
-  renderKpis();renderChanges();populateFilters();renderProducts();renderCompare();renderCampaigns();renderCoverage();renderSocial();renderObservations();
-  const times=[...state.data.sources.filter(x=>isAdmin()||x.status==='ok').map(x=>x.captured_at),...state.data.products.map(x=>x.verified_at)].filter(Boolean).sort();$('hiUpdated').textContent=(isAdmin()?'Son tarama ':'Son güncelleme ')+dt(times.at(-1));
-  $('hiFreshness').textContent=!isAdmin()&&(state.data.products.some(x=>x.stale)||state.data.sources.some(x=>!['ok','shared','archived'].includes(x.status)))?'Bazı paketlerin güncelliği henüz doğrulanamadı. Son bilinen teklifler gösteriliyor.':'';
+  const monitored=state.data.sources.filter(isMonitored);
+  renderKpis();renderChanges();populateFilters(monitored);renderProducts();renderCompare();renderCampaigns();renderCoverage(monitored);renderSocial();renderObservations();
+  const times=[...monitored.filter(x=>isAdmin()||x.status==='ok').map(x=>x.captured_at),...state.data.products.map(x=>x.verified_at)].filter(Boolean).sort();$('hiUpdated').textContent=(isAdmin()?'Son tarama ':'Son güncelleme ')+dt(times.at(-1));
+  $('hiFreshness').textContent=!isAdmin()&&(state.data.products.some(x=>x.stale)||monitored.some(x=>x.status!=='ok'))?'Bazı paketlerin güncelliği henüz doğrulanamadı. Son bilinen teklifler gösteriliyor.':'';
   setView(state.view);
 }
 function setView(view){

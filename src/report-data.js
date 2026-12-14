@@ -3,7 +3,7 @@ import {competitiveWindow,loadCompetitiveChanges} from './competitive-changes.js
 import { collectMonthlyData } from './monthly-report-data.js';
 import { currentBenchmark } from './live-benchmark.js';
 import { ENGINE_VERSION } from './comparable-engine.js';
-import { getHomeInternetMarket } from './home-internet.js';
+import { getHomeInternetMarket, isMonitoredHomeSource } from './home-internet.js';
 import {buildAdReportSection} from './report-ad-media.js';
 import {enrichDailyChanges,loadDailyMobileCatalog} from './daily-brief-evidence.js';
 import {MOBILE_CATALOG_HISTORY_CTES} from './mobile-catalog-history.js';
@@ -113,7 +113,18 @@ function scoreDeltas(benchmark, baseline) {
   });
 }
 
-function dailyHomeSections(home,days=1,now=new Date()){
+const isFwaSource=slug=>['kktcell-superbox','lifecell-digital-superbox','telsim-redbox'].includes(slug);
+
+// Keep failed checks in coverage. Only the daily brief uses retained snapshots
+// as evidence, and its price comparisons check freshness separately.
+function reportCatalog(home,family,type){
+  return {
+    products:(home.products||[]).filter(p=>(type==='daily'||!p.stale)&&(p.product_family||'fixed')===family),
+    sources:(home.sources||[]).filter(s=>isMonitoredHomeSource(s)&&isFwaSource(s.slug)===(family==='fwa'))
+  };
+}
+
+function dailyHomeSections(home,days,now,type){
   const cutoff=new Date(now).getTime()-Math.max(1,Number(days)||1)*86400000;
   const productMap=new Map((home.products||[]).map(x=>[x.product_key,x]));
   const familyChanges=family=>(home.changes||[]).filter(ch=>{
@@ -121,18 +132,13 @@ function dailyHomeSections(home,days=1,now=new Date()){
     if(ch.product_family)return ch.product_family===family;
     const p=productMap.get(ch.product_key);
     if(p)return (p.product_family||'fixed')===family;
-    if(family==='fwa')return ['kktcell-superbox','lifecell-digital-superbox','telsim-redbox'].includes(ch.source_slug)||/superbox|red box/i.test(ch.product_name||'');
-    return !['kktcell-superbox','lifecell-digital-superbox','telsim-redbox'].includes(ch.source_slug)&&!/superbox|red box/i.test(ch.product_name||'');
+    return (isFwaSource(ch.source_slug)||/superbox|red box/i.test(ch.product_name||''))===(family==='fwa');
   });
-  const fixedProducts=(home.products||[]).filter(x=>(x.product_family||'fixed')==='fixed');
-  const fwaProducts=(home.products||[]).filter(x=>x.product_family==='fwa');
-  const fixedSources=(home.sources||[]).filter(s=>!['kktcell-superbox','lifecell-digital-superbox','telsim-redbox'].includes(s.slug));
-  const fwaSources=(home.sources||[]).filter(s=>['kktcell-superbox','lifecell-digital-superbox','telsim-redbox'].includes(s.slug));
   const fixedChanges=familyChanges('fixed'),fwaChanges=familyChanges('fwa');
   const familyCampaigns=family=>(home.campaigns||[]).filter(c=>(c.product_family||(/superbox|red\s*box/i.test([c.source_slug,c.brand,c.name].filter(Boolean).join(' '))?'fwa':'fixed'))===family);
   return {
-    fixed:{products:fixedProducts,campaigns:familyCampaigns('fixed'),sources:fixedSources,changes:fixedChanges,stats:changeStats(fixedChanges),opportunities:home.opportunities||[]},
-    fwa:{products:fwaProducts,campaigns:familyCampaigns('fwa'),sources:fwaSources,changes:fwaChanges,stats:changeStats(fwaChanges),comparison:home.fwa_comparison||{}}
+    fixed:{...reportCatalog(home,'fixed',type),campaigns:familyCampaigns('fixed'),changes:fixedChanges,stats:changeStats(fixedChanges),opportunities:home.opportunities||[]},
+    fwa:{...reportCatalog(home,'fwa',type),campaigns:familyCampaigns('fwa'),changes:fwaChanges,stats:changeStats(fwaChanges),comparison:home.fwa_comparison||{}}
   };
 }
 
@@ -146,7 +152,7 @@ export async function buildReportContext(pool, type, options={},loaders={current
     const [data,benchmark,sources,home]=await Promise.all([
       collectMonthlyData(pool,periodStart,periodEnd),loaders.currentBenchmark(pool),loaders.sourceHealth(pool),loaders.getHomeInternetMarket(pool,{refresh:false})
     ]);
-    const changes=data.changes,daily_home=dailyHomeSections({...home,changes:data.homeChanges},30,periodEnd);
+    const changes=data.changes,daily_home=dailyHomeSections({...home,changes:data.homeChanges},30,periodEnd,type);
     return {...adSection,type,title:REPORT_NAMES[type],days,period_start:periodStart.toISOString(),period_end:periodEnd.toISOString(),generated_at:periodEnd.toISOString(),
       market:marketPulseFromRows(changes,30,periodEnd),benchmark,sources,changes,stats:changeStats(changes),score_deltas:scoreDeltas(benchmark,data.baseline),evidence:data.evidence,daily_home,
       monthly:{...data.summary,trend:data.trend,coverage:data.coverage,total_changes:changes.length+data.homeChanges.length}};
@@ -155,7 +161,7 @@ export async function buildReportContext(pool, type, options={},loaders={current
   if(type==='home'||type==='fwa'){
     const home=await loaders.getHomeInternetMarket(pool,{refresh:false});
     const family=type==='fwa'?'fwa':'fixed';
-    const products=(home.products||[]).filter(x=>(x.product_family||'fixed')===family);
+    const {products,sources}=reportCatalog(home,family,type);
     const productMap=new Map((home.products||[]).map(x=>[x.product_key,x]));
     const changes=(home.changes||[]).filter(ch=>{
       const p=productMap.get(ch.product_key);
@@ -163,7 +169,6 @@ export async function buildReportContext(pool, type, options={},loaders={current
       if(type==='fwa')return ch.source_slug==='telsim-redbox'||/superbox|red box/i.test(ch.product_name||'');
       return ch.source_slug!=='telsim-redbox'&&!/superbox|red box/i.test(ch.product_name||'');
     });
-    const sources=(home.sources||[]).filter(s=>type==='fwa'?['kktcell-superbox','lifecell-digital-superbox','telsim-redbox'].includes(s.slug):!['kktcell-superbox','lifecell-digital-superbox','telsim-redbox'].includes(s.slug));
     return {
       ...adSection,type,title:REPORT_NAMES[type],days,
       period_start:periodStart.toISOString(),period_end:periodEnd.toISOString(),generated_at:periodEnd.toISOString(),
@@ -189,7 +194,7 @@ export async function buildReportContext(pool, type, options={},loaders={current
     if(home)home={...home,changes:enriched.homeChanges};
   }
   const market=marketPulseFromRows(changes,days,periodEnd);
-  const daily_home=(type==='daily'||type==='weekly')?dailyHomeSections(home,days,periodEnd):null;
+  const daily_home=(type==='daily'||type==='weekly')?dailyHomeSections(home,days,periodEnd,type):null;
   return {
     ...adSection,type,title:REPORT_NAMES[type]||'Markets Pulse Raporu',days,
     period_start:periodStart.toISOString(),period_end:periodEnd.toISOString(),generated_at:periodEnd.toISOString(),
