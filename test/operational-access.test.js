@@ -93,7 +93,8 @@ test('standard published ad results retain business data and evidence without pr
   const response=await request('/api/ad-visuals'),data=await response.json();assert.equal(response.status,200);
   assert.equal(data.rows[0].title,'Published package');assert.equal(data.rows[0].offer.price_try,499);
   assert.equal(data.pagination.total,1);assert.equal(data.groups.gsm,1);assert.equal(data.brand_groups.Telsim.gsm,1);
-  assert.deepEqual(data.display_status,{incomplete:true,updated_at:seen});
+  // A published analysis is not a completed source check; this cloud fixture has no scan jobs.
+  assert.deepEqual(data.display_status,{incomplete:true,updated_at:null});
   for(const key of ['cloud','monitoring','pending_media'])assert.ok(!Object.hasOwn(data,key));
   for(const key of ['ai_queue_status','ai_analysis','taxonomy_version'])assert.ok(!Object.hasOwn(data.rows[0],key));
   const source=data.source_directory.find(row=>row.brand==='KKTCELL');assert.equal(source.page_id,'127496543986832');
@@ -134,10 +135,11 @@ test('archive is readable by standard users without operational details and vali
 });
 
 test('plain completeness reflects stale analysis, waiting work and partial supplier coverage without exposing reasons',()=>{
-  const complete={rows:[],monitoring:{status:'ok',stale:false,checked_at:seen},pending_media:{total:0},cloud:{worker_online:true,vision_configured:true,candidates:{},sources:[],capture_provider:{enabled:true,configured:true,runs:[{coverage_complete:true}]}}};
+  const complete={rows:[],monitoring:{status:'ok',stale:false,checked_at:seen},pending_media:{total:0},cloud:{worker_online:true,vision_configured:true,candidates:{},sources:[],capture_provider:{enabled:true,configured:true,runs:[{coverage_complete:true,list_matches_latest_scan:true}]}}};
   assert.equal(standardAdVisuals(complete).display_status.incomplete,false);
   const cases=[{monitoring:{status:'partial',checked_at:seen}},{monitoring:{status:'ok',stale:true,checked_at:seen}},{pending_media:{total:1}},
     {cloud:{...complete.cloud,worker_online:false}},{cloud:{...complete.cloud,candidates:{retry:1}}},{cloud:{...complete.cloud,sources:[{status:'blocked'}]}},
+    ...[false,null].map(match=>({cloud:{...complete.cloud,capture_provider:{enabled:true,configured:true,runs:[{coverage_complete:true,list_matches_latest_scan:match}]}}})),
     {cloud:{...complete.cloud,capture_provider:{enabled:true,configured:true,runs:[{coverage_complete:false}]}}}];
   for(const patch of cases)assert.equal(standardAdVisuals({...complete,...patch}).display_status.incomplete,true);
 });

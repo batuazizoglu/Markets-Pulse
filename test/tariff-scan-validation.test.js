@@ -202,9 +202,9 @@ test('successful complete scans still publish genuine prices and require two com
   await reset();await scan(page(card()+second()));
   const first=await scan(page(card({price:'1099'})));
   assert.equal(first.ok,true);assert.equal(first.changes,1);
-  assert.equal(first.validation.contract_version,'telsim-dom-v2');
+  assert.equal(first.validation.contract_version,'telsim-dom-v3');
   const evidence=(await db.query('SELECT screenshot_meta FROM snapshots WHERE scan_id=$1',[first.scan_id])).rows[0];
-  assert.equal(evidence.screenshot_meta.validation.contract_version,'telsim-dom-v2');
+  assert.equal(evidence.screenshot_meta.validation.contract_version,'telsim-dom-v3');
   assert.deepEqual((await db.query('SELECT field_name,old_value,new_value FROM changes')).rows,[{field_name:'Fiyat',old_value:'999',new_value:'1099'}]);
   const waiting=(await db.query("SELECT active,missing_count FROM products WHERE current_name='Super Simple 20'")).rows[0];
   assert.deepEqual(waiting,{active:true,missing_count:1});
@@ -253,5 +253,32 @@ test('retired Super Red duplicate cannot replace a tracked live card or generate
   assert.equal(withoutPurchaseControl.ok,false);assert.match(withoutPurchaseControl.error,/Super Red 10/);
   const ambiguous=await run(red('699')+red('759')+second()+retired);
   assert.equal(ambiguous.ok,false);assert.match(ambiguous.error,/Super Red 10/);
+  assert.deepEqual(await catalogueState(),before);
+});
+
+test('5G archive recovery keeps 4.5G history and only reports genuine tracked price changes',async()=>{
+  await reset();
+  const other={id:2,...SOURCE_DEFS[2]};
+  await db.query('INSERT INTO sources(id,slug,name,url) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',[other.id,other.slug,other.name,other.url]);
+  const legacy=price=>card({name:'Red Box 200 GB',data:'4.5G',extra:'12 Ay Tarifeye Ek</p><p>200 GB',price});
+  const retired=`<div class="shadow-full"><div class="rounded-t">5G Red Box 300 GB</div><div>
+    <h1 class="text-2xl">5G</h1><p>12 Ay Tarifeye Ek</p><div>300 GB</div>
+    <div><span>₺</span><h1 class="text-4xl">999</h1> / ay</div><button>Detayları Göster</button>
+  </div></div>`;
+  const run=html=>scanSource(other,{db,fetchPage:async()=>({ok:true,status:200,text:async()=>page(html)}),captureEvidence});
+  assert.equal((await run(legacy('850')+card())).ok,true);
+  const baseline=await catalogueState();
+  const recovery=await run(legacy('850')+card()+retired);
+  assert.equal(recovery.ok,true);assert.equal(recovery.changes,0);
+  assert.deepEqual((await catalogueState()).product_versions,baseline.product_versions);
+  assert.equal((await queueGsmChangeNotification(db,[recovery.scan_id])).status,'no_changes');
+  const changed=await run(retired+legacy('950')+card());
+  assert.equal(changed.ok,true);assert.equal(changed.changes,1);
+  const before=await catalogueState();
+  assert.equal(before.products.length,2);
+  assert.deepEqual(before.changes.map(x=>[x.field_name,x.old_value,x.new_value]),[['Fiyat','850','950']]);
+  assert.equal(before.changes[0].product_id,baseline.products.find(p=>p.current_name==='12 Ay Tarifeye Ek').id);
+  const rejected=await run(legacy('999')+card()+retired.replace('>300 GB<','>500 GB<'));
+  assert.equal(rejected.ok,false);assert.match(rejected.error,/TARIFF_CONTRACT_ERROR/);
   assert.deepEqual(await catalogueState(),before);
 });

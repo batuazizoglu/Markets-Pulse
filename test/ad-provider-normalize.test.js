@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {normalizeProviderItem} from '../src/ad-provider-normalize.js';
+import {adLibraryUrl} from '../src/ad-library-url.js';
 
 const source={brand:'Nethouse',page_id:'159064954156749'};
 const url=(name,signature='one')=>'https://scontent.xx.fbcdn.net/'+name+'.jpg?oh='+signature;
@@ -55,9 +56,53 @@ test('error and completeness records never masquerade as a successful empty resu
   assert.equal(normalizeProviderItem({},source).kind,'invalid');
 });
 
+test('source coverage rejects contradictory, malformed, estimated and differently filtered totals while preserving usable ads',()=>{
+  const valid={pageID:source.page_id,totalCount:2,expected_ads:2,coverage_complete:true,isResultComplete:true};
+  assert.equal(normalizeProviderItem(valid,source).expected_count,2);
+  const reordered=new URL(adLibraryUrl(source));reordered.searchParams.sort();
+  assert.equal(normalizeProviderItem({...valid,inputUrl:reordered.href},source).complete,true);
+  const invalid=[
+    {expected_ads:3},{totalCount:'2'},{totalCount:2147483648,expected_ads:2147483648},
+    {totalCountIsMinimum:true},{totalCountIsMinimum:'false'},
+    {coverage_complete:'true'},{isResultComplete:false},
+    {inputUrl:adLibraryUrl(source).replace('country=CY','country=ALL')},
+    {inputUrl:adLibraryUrl(source).replace('active_status=active','active_status=all')}
+  ];
+  for(const patch of invalid){
+    const summary=normalizeProviderItem({...valid,...patch},source);
+    assert.notEqual(summary.complete,true);
+    const ad=normalizeProviderItem({...item({images:[url('usable')]}),...valid,...patch},source);
+    assert.equal(ad.kind,'ad');assert.notEqual(ad.complete,true);assert.equal(ad.assets.length,1);
+  }
+  assert.equal(normalizeProviderItem({coverage_complete:true},source).kind,'invalid');
+  assert.equal(normalizeProviderItem({pageID:source.page_id,coverage_complete:true},source).complete,true);
+});
+
 test('the normalizer has no twelve-ad or first-creative truncation',()=>{
   const records=Array.from({length:30},(_,index)=>({...item({images:Array.from({length:15},(_,creative)=>url('ad'+index+'creative'+creative))}),adArchiveID:String(10000000+index),adArchiveId:String(10000000+index)}));
   const normalized=records.map(record=>normalizeProviderItem(record,source));
   assert.equal(normalized.length,30);assert.equal(normalized.reduce((sum,record)=>sum+record.assets.length,0),450);
   assert.equal(normalized.every(record=>record.kind==='ad'),true);
+});
+
+test('only the exact empty-or-private Apify row for the requested active CY page is an unverified hint',()=>{
+  const url=adLibraryUrl(source);
+  const observed={url,error:'no_items',errorDescription:'Empty or private data for provided input'};
+  const hint=normalizeProviderItem(observed,source);
+  assert.equal(hint.kind,'empty_hint');assert.equal(hint.expected_count,null);assert.equal(hint.complete,null);
+  for(const invalid of [{url:undefined},{url:url.replace('CY','ALL')},{url:url.replace('active&','all&')},
+    {url:url+'&country=ALL'},{url:url.replace(source.page_id,'123456')},{pageID:'999999'},
+    {errorDescription:'Access denied'},{errorDescription:'429'},{totalCount:0},{isResultComplete:true},{adArchiveID:'123456'}]){
+    assert.notEqual(normalizeProviderItem({...observed,...invalid},source).kind,'empty_hint');
+  }
+});
+
+test('zero summaries cannot retire the wrong page or silently change country via the url alias',()=>{
+  const url=adLibraryUrl(source),summary={totalCount:0,isResultComplete:true};
+  for(const scope of [{},{url:adLibraryUrl({page_id:'123456789'})},{url:url.replace('CY','ALL')},
+    {inputUrl:url,url:url.replace('CY','ALL')},{url:123},{pageID:source.page_id,url:'https://example.org/'}]){
+    const result=normalizeProviderItem({...summary,...scope},source);
+    assert.equal(result.complete,false);assert.equal(result.expected_count,null);
+  }
+  assert.equal(normalizeProviderItem({...summary,url},source).complete,true);
 });

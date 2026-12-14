@@ -14,12 +14,15 @@ export function liveAdWindow(now=new Date(),policy=AD_LIFECYCLE_DEFAULTS){
   const hours=Number(policy.active_max_age_hours)||AD_ACTIVE_MAX_AGE_HOURS;
   return [new Date(+now-hours*3600000).toISOString(),new Date(+now+300000).toISOString()];
 }
+// Both the published list and the source audit use this predicate on ad_visual_lifecycle AS a.
+export const activeVisualSql=`a.activity_status='active' AND a.activity_checked_at>=$1::timestamptz AND a.activity_checked_at<=$2::timestamptz AND NOT a.superseded AND NOT a.missed_latest_check`;
 export function liveAdSql(alias,json='analysis_json'){
   const payload=`${alias}.${json}`;
   const checked=`COALESCE(l.checked_at,${alias}.observed_at)`;
   const status=`COALESCE(l.ad_status,${payload}->>'ad_status')`;
-  return {join:`LEFT JOIN ad_live_status l ON l.page_id=${payload}->>'page_id' AND l.ad_id=${payload}->>'ad_id'`,checked,status,
-    where:`${status}='active' AND ${checked}>=$1::timestamptz AND ${checked}<=$2::timestamptz`};
+  return {join:`LEFT JOIN ad_live_status l ON l.page_id=${payload}->>'page_id' AND l.ad_id=${payload}->>'ad_id'
+    LEFT JOIN ad_latest_provider_check scan ON scan.page_id=${payload}->>'page_id'`,checked,status,
+    where:`${status}='active' AND (scan.checked_at IS NULL OR ${checked}>=scan.checked_at) AND ${checked}>=$1::timestamptz AND ${checked}<=$2::timestamptz`};
 }
 export async function recordAdStatus(db,ad){
   const at=ad.status_observed_at||ad.observed_at;

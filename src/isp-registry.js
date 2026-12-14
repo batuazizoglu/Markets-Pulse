@@ -160,7 +160,7 @@ export const ISP_COMPANIES = [
     "brand": "Nethouse",
     "id": "netonline",
     "legal_name": "Netonline Bilişim Şirketi Ltd.",
-    "website": "https://nethouse.net/tr/",
+    "website": "https://nethouse.net/",
     "website_status": "verified"
   },
   {
@@ -454,7 +454,8 @@ export const EXTRA_HOME_SOURCES = [
     "slug": "primenet-home",
     "provider": "Primenet",
     "name": "Primenet • WDSL / ADSL",
-    "url": "https://www.primenet.com.tr/bireysel-internet-cozumleri/",
+    "url": "https://www.primenet.com.tr/bireysel-internet-cozumleri",
+    "fallback_urls": ["https://www.primenet.com.tr/bireysel-internet-cozumleri/"],
     "parser": "primenet",
     "revision": 2,
     "company_ids": [
@@ -467,7 +468,8 @@ export const EXTRA_HOME_SOURCES = [
     "slug": "primenet-business",
     "provider": "Primenet",
     "name": "Primenet • Kurumsal",
-    "url": "https://www.primenet.com.tr/kurumsal-internet-cozumleri/",
+    "url": "https://www.primenet.com.tr/kurumsal-internet-cozumleri",
+    "fallback_urls": ["https://www.primenet.com.tr/kurumsal-internet-cozumleri/"],
     "parser": "services",
     "company_ids": [
       "primenet"
@@ -567,7 +569,9 @@ export const EXTRA_HOME_SOURCES = [
     "provider": "Gold Surf",
     "name": "Gold Surf • WDSL / ADSL",
     "url": "https://www.gold-surf.com/",
+    "fallback_urls": ["https://gold-surf.com/index.html"],
     "parser": "goldsurf",
+    "revision": 2,
     "company_ids": [
       "goldsurf"
     ],
@@ -756,6 +760,7 @@ export const EXTRA_HOME_SOURCES = [
     "name": "Longnet • Sabit Genişbant",
     "url": "https://longnetcyprus.com/",
     "aliases": ["https://www.longnetcyprus.com/"],
+    "fallback_urls": ["https://www.longnetcyprus.com/"],
     "parser": "services",
     "company_ids": [
       "longnet"

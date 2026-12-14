@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {safeProviderImageUrl} from './ad-provider-client.js';
+import {sameAdLibraryQuery} from './ad-library-url.js';
 
 const ID = /^\d{5,30}$/;
 const object = value => value && typeof value==='object' && !Array.isArray(value);
@@ -17,14 +18,11 @@ function errorCode(value) {
   const message=String(value || '');
   return /\b429\b|rate.?limit/i.test(message) ? 'PROVIDER_SOURCE_RATE_LIMITED' : /\b40[137]\b|access denied|captcha|log.?in|forbidden/i.test(message) ? 'PROVIDER_SOURCE_ACCESS_DENIED' : 'PROVIDER_SOURCE_ERROR';
 }
-function count(value) {return Number.isSafeInteger(value) && value>=0 ? value : null;}
 function primaryPath(urls) {return new URL(urls[0]).pathname;}
 
 export function normalizeProviderItem(item,source) {
   const result={kind:'invalid',assets:[],expected_count:null,complete:null,error:'PROVIDER_ITEM_INVALID'};
   if (!object(item) || !ID.test(String(source?.page_id || ''))) return result;
-  result.expected_count=count(item.totalCount);
-  result.complete=typeof item.isResultComplete==='boolean' ? item.isResultComplete : null;
   const snapshot=object(item.snapshot) ? item.snapshot : {};
   const page=identity([item.pageID,item.pageId,item.page_id,snapshot.pageId,snapshot.pageID,snapshot.page_id]);
   const ad=identity([item.adArchiveID,item.adArchiveId,item.ad_archive_id,item.ad_id]);
@@ -33,7 +31,30 @@ export function normalizeProviderItem(item,source) {
     try {inputPage=new URL(item.inputUrl).searchParams.get('view_all_page_id');} catch {return result;}
   }
   if (!page.valid || !ad.valid || (page.value && page.value!==String(source.page_id)) || (inputPage && inputPage!==String(source.page_id))) return {...result,error:'PROVIDER_IDENTITY_MISMATCH'};
+  // Apify can emit a single error row for either an empty or a private
+  // source. It is never zero evidence. Only the exact scoped response may
+  // request an independent count; denials and other errors remain failures.
+  if(item.error==='no_items' && text(item.errorDescription)==='Empty or private data for provided input' &&
+    Object.keys(item).every(k=>['error','errorDescription','url','inputUrl','pageId','pageID','page_id'].includes(k)) &&
+    sameAdLibraryQuery(item.url??item.inputUrl,source) &&
+    (!present(item.inputUrl)||sameAdLibraryQuery(item.inputUrl,source))){
+    return {...result,kind:'empty_hint',error:'PROVIDER_SOURCE_NO_ITEMS'};
+  }
   if (item.error || item.errorDescription) return {...result,kind:'error',error:errorCode(String(item.error || '')+' '+String(item.errorDescription || ''))};
+  const totals=[item.totalCount,item.expected_ads].filter(present);
+  const flags=[item.isResultComplete,item.coverage_complete].filter(present);
+  const exact=totals.every(n=>Number.isSafeInteger(n)&&n>=0&&n<=2147483647&&n===totals[0]);
+  // The actor uses both url and inputUrl for source summaries. A creative
+  // can have its own unrelated destination URL, so only check url on summaries.
+  const urls=[item.inputUrl,...(ad.value?[]:[item.url])].filter(present);
+  const sameScope=urls.every(url=>sameAdLibraryQuery(url,source)) &&
+    (totals[0]!==0||!!page.value||urls.length>0);
+  if(!exact || (present(item.totalCountIsMinimum)&&item.totalCountIsMinimum!==false) || !sameScope || flags.some(f=>typeof f!=='boolean'))result.complete=false;
+  else {
+    result.expected_count=totals[0]??null;
+    if(flags.length)result.complete=flags.every(f=>f===true);
+    if(!ad.value && result.complete===true && result.expected_count==null && !page.value && !urls.length)result.complete=null;
+  }
   if (!ad.value) return result.expected_count!==null || result.complete!==null ? {...result,kind:'summary',page_id:page.value || String(source.page_id),error:null} : result;
   if (!page.value) return {...result,error:'PROVIDER_IDENTITY_MISSING'};
   const body=itemText(snapshot), assets=[], seen=new Map();

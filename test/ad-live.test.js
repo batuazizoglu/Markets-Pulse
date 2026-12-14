@@ -116,3 +116,82 @@ test('archive is the exact complement of current ads, including unknown status a
     assert.equal((await db.query('SELECT count(*)::int n FROM ad_visual_items')).rows[0].n,7);
   }finally{await db.close();}
 });
+
+test('a partial KKTCELL scan moves yesterday-only ads to archive without asserting inactivity',async()=>{
+  const db=await setup(),kktcell='127496543986832';
+  try{
+    const cards=Array.from({length:5},(_,i)=>{
+      const a=ad(String(600001+i),'active',24);
+      return {...a,brand:'KKTCELL',page_id:kktcell,key:[kktcell,a.ad_id,'1'].join(':')};
+    });
+    for(const card of cards){await seed(db,card);await recordAdStatus(db,card);}
+    await seed(db,ad('700001')); // Another page keeps its own observations.
+    const job=(await db.query(`INSERT INTO ad_cloud_jobs(batch_key,brand,source_json)
+      VALUES('partial-daily','KKTCELL',$1) RETURNING id`,[{page_id:kktcell}])).rows[0];
+    await db.query(`INSERT INTO ad_provider_runs(job_id,state,max_run_usd,created_at,finished_at)
+      VALUES($1,'partial',0.1,$2,$3)`,[job.id,at(1),at(0)]);
+    for(const card of cards.slice(0,4))await recordAdStatus(db,{...card,observed_at:at(1)});
+    const missing=cards[4];
+    await db.query('INSERT INTO ad_visual_evidence(sha256,jpeg) VALUES($1,$2)',[hash,jpeg]);
+    const pending={...missing,variant_id:'2',key:[kktcell,missing.ad_id,'2'].join(':')};
+    await db.query('INSERT INTO ad_cloud_candidates(ad_key,job_id,fingerprint,payload,observed_at) VALUES($1,$2,$3,$4,$5)',
+      [pending.key,job.id,'older',pending,pending.observed_at]);
+    await db.exec(SCHEMA_SQL);
+    const active=await getAdVisuals(db,{now,brand:'KKTCELL'}),archive=await getAdVisuals(db,{now,brand:'KKTCELL',view:'archive'});
+    assert.deepEqual(active.rows.map(a=>a.ad_id).sort(),cards.slice(0,4).map(a=>a.ad_id));
+    assert.deepEqual(archive.rows.map(a=>[a.ad_id,a.archive_reason,a.ad_status]),[[missing.ad_id,'not_seen','active']]);
+    assert.equal((await getPendingAdVisuals(db,{now,brand:'KKTCELL'})).total,0);
+    assert.equal((await db.query('SELECT active_count FROM ad_source_live_counts WHERE page_id=$1',[kktcell])).rows[0].active_count,4);
+    assert.equal((await getAdVisuals(db,{now,brand:'Telsim'})).pagination.total,1);
+    // An old dataset finishing late cannot move the cutoff backwards.
+    const old=(await db.query("INSERT INTO ad_cloud_jobs(batch_key,brand,source_json) VALUES('delayed','KKTCELL',$1) RETURNING id",[{page_id:kktcell}])).rows[0];
+    await db.query("INSERT INTO ad_provider_runs(job_id,state,max_run_usd,created_at,finished_at) VALUES($1,'partial',0.1,$2,$3)",[old.id,at(25),at(0)]);
+    assert.equal((await getAdVisuals(db,{now,brand:'KKTCELL'})).pagination.total,4);
+    await recordAdStatus(db,{...missing,observed_at:at(0)});
+    assert.equal((await getAdVisuals(db,{now,brand:'KKTCELL'})).pagination.total,5);
+  }finally{await db.close();}
+});
+
+test('KKTCELL freshness expires after exactly 30 hours of active verification, independently of creative age',async()=>{
+  const db=await setup(),kktcell='127496543986832';
+  try{
+    const cards=Array.from({length:4},(_,i)=>{
+      const a=ad(String(800001+i),'active',72);
+      return {...a,brand:'KKTCELL',page_id:kktcell,key:[kktcell,a.ad_id,'1'].join(':')};
+    });
+    for(const card of cards)await seed(db,card);
+    await recordAdStatus(db,{...cards[0],observed_at:at(30)});
+    await recordAdStatus(db,{...cards[1],observed_at:new Date(+now-30*3600000-1).toISOString()});
+    await recordAdStatus(db,{...cards[2],ad_status:'inactive',observed_at:at(0)});
+    await recordAdStatus(db,{...cards[3],ad_status:'unknown',observed_at:at(0)});
+    // A delayed active result with the same timestamp cannot revive a confirmed inactive ad.
+    await recordAdStatus(db,{...cards[2],observed_at:at(0)});
+    const current=await getAdVisuals(db,{now,brand:'KKTCELL'});
+    assert.deepEqual(current.rows.map(a=>a.ad_id),['800001']);
+    assert.equal(current.visibility.max_observation_age_hours,30);
+    const archive=await getAdVisuals(db,{now,brand:'KKTCELL',view:'archive'});
+    assert.deepEqual(Object.fromEntries(archive.rows.map(a=>[a.ad_id,a.archive_reason])),{
+      '800002':'outdated','800003':'inactive','800004':'unverified'
+    });
+    assert.equal((await getAdVisuals(db,{now:new Date(+now+1),brand:'KKTCELL'})).pagination.total,0);
+    assert.equal((await db.query('SELECT count(*)::int n FROM ad_visual_items')).rows[0].n,4);
+  }finally{await db.close();}
+});
+
+test('a failed or ambiguous latest KKTCELL check archives prior observations as unconfirmed, not inactive',async()=>{
+  for(const state of ['error','start_unknown']){
+    const db=await setup(),kktcell='127496543986832';
+    try{
+      const card={...ad('810001','active',2),brand:'KKTCELL',page_id:kktcell,key:kktcell+':810001:1'};
+      await seed(db,card);await recordAdStatus(db,card);
+      const job=(await db.query(`INSERT INTO ad_cloud_jobs(batch_key,brand,source_json,status)
+        VALUES($1,'KKTCELL',$2,'blocked') RETURNING id`,['failed-'+state,{page_id:kktcell}])).rows[0];
+      await db.query(`INSERT INTO ad_provider_runs(job_id,state,max_run_usd,created_at,finished_at)
+        VALUES($1,$2,0.1,$3,$4)`,[job.id,state,at(1),at(0)]);
+      assert.equal((await getAdVisuals(db,{now,brand:'KKTCELL'})).pagination.total,0);
+      const archive=await getAdVisuals(db,{now,brand:'KKTCELL',view:'archive'});
+      assert.deepEqual(archive.rows.map(a=>[a.ad_id,a.archive_reason,a.ad_status]),[['810001','not_seen','active']]);
+      assert.equal((await db.query("SELECT count(*)::int n FROM ad_live_status_history WHERE source='complete_scan'")).rows[0].n,0);
+    }finally{await db.close();}
+  }
+});

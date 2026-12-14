@@ -5,7 +5,7 @@ import {extractRelevantText, normalizeIdentity, parseCards} from './parser.js';
 // This contract covers the existing GSM parser's supported card shapes. Known
 // untracked shapes are inventoried explicitly, never silently treated as a
 // disappearing tracked product. New layouts require a reviewed contract update.
-export const TARIFF_CONTRACT_VERSION = 'telsim-dom-v2';
+export const TARIFF_CONTRACT_VERSION = 'telsim-dom-v3';
 const shellSelector = 'div.shadow-full';
 const quotaSelector = 'h1.text-2xl';
 const priceSelector = 'h1.text-4xl';
@@ -43,6 +43,22 @@ function sourceContract(source) {
 }
 
 function supportedShape(name, quota, text, sourceSlug, hasPurchaseControl) {
+  // The four 5G Red Box cards also appear under Satışa Kapalı Tarifeler.
+  // Unlike the tracked 4.5G cards, a numeric allowance here must not create
+  // another GSM product called "12 Ay Tarifeye Ek". Only admit the exact
+  // archive layout with matching title/body and no purchase control.
+  if (sourceSlug === 'diger-faturali' && quota === '5G' && !hasPurchaseControl) {
+    const [title, technology, term, allowance, ...tail] = text.split('\n');
+    if (title !== name || technology !== quota || !['Sınırsız', '300 GB', '500 GB'].includes(allowance) ||
+        name !== `5G Red Box ${allowance}`) return null;
+    if (term === '24 Ay Tarifeye Ek') {
+      const phase = /^son 12 ay ([\d.,]+) TL$/i.exec(tail.shift());
+      if (allowance !== 'Sınırsız' || !phase || amount(phase[1]) == null) return null;
+    } else if (term !== '12 Ay Tarifeye Ek') return null;
+    if (!/^₺\s*[\d.,]+\s*\/\s*ay Detayları Göster$/.test(tail.join(' '))) return null;
+    return {excluded: 'retired-5g-redbox', ...(allowance === 'Sınırsız' ? {} :
+      {data: Number.parseInt(allowance, 10), legacyName: term})};
+  }
   // The archive repeats the same display names as current offers, but the
   // archive combines standard data and Özgür Pass in the heading. Recognize
   // only the proven retired Super Red layout; never import it as a new offer.
@@ -92,7 +108,7 @@ export function parseValidatedTariffPage(html, source) {
     reject('Kart sayısı ile fiyat, kota veya detay alanı sayısı uyuşmuyor');
   }
 
-  const cards = [], excluded = [], purchasableRedCards = new Map();
+  const cards = [], excluded = [], isolatedHashes = [], purchasableRedCards = new Map();
   for (const [index, node] of shells.entries()) {
     const shell = $(node), sections = shell.children();
     if (shell.find(shellSelector).length || sections.length !== 2 || !sections.first().hasClass('rounded-t')) {
@@ -111,17 +127,21 @@ export function parseValidatedTariffPage(html, source) {
     const shape = supportedShape(name, normalize(quotas.text()), text, expected.slug, hasPurchaseControl);
     if (!shape) reject('Kota alanında tanınmayan veya belirsiz kart biçimi', index);
     const parsed = parseCards(text);
+    const card = parsed[0];
+    // Include numeric archive cards in the independent whole-page audit,
+    // while keeping their observations out of the publishable catalogue.
+    if (!shape.excluded || shape.data != null) {
+      if (parsed.length !== 1) reject('Fiziksel kart tek bir eksiksiz pakete dönüştürülemedi', index);
+      if (card.name !== (shape.legacyName || name) || card.price_try !== price || card.data_gb !== shape.data) {
+        reject('Okunan paket adı, fiyat veya kota kendi kart alanıyla eşleşmiyor', index);
+      }
+      isolatedHashes.push(card.product_hash);
+    } else if (parsed.length) reject('Kapsam dışı kart komşu alanlardan paket üretiyor', index);
     if (shape.excluded) {
-      if (parsed.length) reject('Kapsam dışı kart komşu alanlardan paket üretiyor', index);
       excluded.push({name, identity_base: normalizeIdentity(name), reason: shape.excluded,
         ...(/^Red Box /i.test(name) && name !== 'Red Box Sınırsız'
           ? {protected_identity_bases: [normalizeIdentity('12 Ay Tarifeye Ek')]} : {})});
       continue;
-    }
-    if (parsed.length !== 1) reject('Fiziksel kart tek bir eksiksiz pakete dönüştürülemedi', index);
-    const card = parsed[0];
-    if (card.name !== (shape.legacyName || name) || card.price_try !== price || card.data_gb !== shape.data) {
-      reject('Okunan paket adı, fiyat veya kota kendi kart alanıyla eşleşmiyor', index);
     }
     // Competing SMS values cannot be resolved by simply taking the first one.
     const sms = [...text.matchAll(/(\d[\d.]*)\s*SMS\b/gi)].map(match => Number(match[1].replace(/\./g, '')));
@@ -139,7 +159,7 @@ export function parseValidatedTariffPage(html, source) {
   // Also audit the text view. Losing all styling selectors on one otherwise
   // readable card must not hide it from both the inventory and removal guard.
   const pageHashes = parseCards(relevantText).map(card => card.product_hash).sort();
-  const isolatedHashes = cards.map(card => card.product_hash).sort();
+  isolatedHashes.sort();
   if (JSON.stringify(pageHashes) !== JSON.stringify(isolatedHashes)) {
     reject('Sayfa içeriği ile doğrulanan kartların kapsamı veya alanları uyuşmuyor');
   }

@@ -42,3 +42,67 @@ test('fallback diagnostics expose a known status but never untrusted upstream te
     await assert.rejects(read(source,hosts,async dispatcher=>{if(!dispatcher)throw timeout();throw error},{env,createAgent:()=>({destroy:async()=>{}})}),e=>e.message.includes(want)&&!e.message.includes('secret'));
   }
 });
+
+test('official alternates stay on the same approved HTTPS domain and only handle availability failures',async()=>{
+  const www='https://www.official.example/pricing',allowed=new Set([...hosts,'www.official.example','other.example']);
+  const backup={...source,fallback_urls:[www]};
+  const tls=Object.assign(new Error('TLS'),{cause:{code:'ERR_TLS_CERT_ALTNAME_INVALID'}});
+  for(const error of [tls,new Error('HTTP 500'),timeout(),new DOMException('timeout','TimeoutError')]){
+    const calls=[];
+    const result=await read(backup,allowed,async(dispatcher,url)=>{
+      calls.push(url);assert.equal(dispatcher,undefined);
+      if(url===source.url)throw error;
+      return {meta:{count:2}};
+    },{env});
+    assert.deepEqual(calls,[source.url,www]);
+    assert.equal(result.meta.transport,'alternate');assert.equal(result.meta.count,2);
+  }
+  for(const url of ['http://www.official.example/','https://other.example/','https://www.official.example:8443/','https://u:p@www.official.example/',source.url,'not a url']){
+    let calls=0;
+    await assert.rejects(read({...source,fallback_urls:[url]},allowed,async()=>{calls++;throw tls},{env}),e=>e===tls);
+    assert.equal(calls,1);
+  }
+  for(const error of [new Error('HTTP 403'),new Error('HTTP 429'),new Error('parse failure')]){
+    let calls=0;
+    await assert.rejects(read(backup,allowed,async()=>{calls++;throw error},{env}),e=>e===error);
+    assert.equal(calls,1);
+  }
+});
+
+test('connection timeouts on both official endpoints can use one configured transport, never after a denial',async()=>{
+  const www='https://www.official.example/pricing',allowed=new Set([...hosts,'www.official.example']);
+  for(const denied of [true,false]){
+    let calls=0,opened=0,destroyed=0;
+    const run=read({...source,fallback_urls:[www]},allowed,async(dispatcher,url)=>{
+      calls++;
+      if(url===source.url)throw new DOMException('timeout','TimeoutError');
+      if(denied)throw new Error('HTTP 403');
+      if(!dispatcher)throw timeout();
+      assert.equal(url,www);return {ok:true};
+    },{env,createAgent:()=>{opened++;return {destroy:async()=>{destroyed++}}}});
+    if(denied)await assert.rejects(run,/403/);
+    else assert.equal((await run).meta.transport,'proxy');
+    assert.equal(calls,denied?2:3);
+    assert.equal(opened,denied?0:1);assert.equal(destroyed,opened);
+  }
+});
+
+test('official fallback never accepts a downgraded redirect, invalid content or an invalid certificate',async()=>{
+  const original=globalThis.fetch;
+  try{
+    const registered=HOME_INTERNET_SOURCES.find(s=>s.slug==='longnet-home');
+    const tls=()=>Object.assign(new Error('TLS'),{cause:{code:'ERR_TLS_CERT_ALTNAME_INVALID'}});
+    for(const mode of ['downgrade','bad-content','tls']){
+      const calls=[];
+      globalThis.fetch=async url=>{
+        calls.push(url);
+        if(calls.length===1||mode==='tls')throw tls();
+        if(mode==='downgrade')return new Response('',{status:302,headers:{location:'http://www.longnetcyprus.com/'}});
+        return new Response('<html><body>Maintenance</body></html>');
+      };
+      const result=await fetchSource(registered);
+      assert.equal(result.ok,false);assert.equal(result.products.length,0);
+      assert.deepEqual(calls,[registered.url,registered.fallback_urls[0]]);
+    }
+  }finally{globalThis.fetch=original}
+});

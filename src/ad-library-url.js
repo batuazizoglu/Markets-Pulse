@@ -9,3 +9,13 @@ export function adLibraryUrl(source,{allowKeyword=true}={}){
   else {query.set('search_type','keyword_unordered');query.set('q',searchName)}
   return 'https://www.facebook.com/ads/library/?'+query;
 }
+
+// Parameter order may differ across provider views. Country, page ID, active
+// status, query multiplicity and all other filters must match exactly.
+export function sameAdLibraryQuery(value,source){
+  const wanted=adLibraryUrl(source,{allowKeyword:false});
+  if(!wanted||typeof value!=='string'||!URL.canParse(value))return false;
+  const expected=new URL(wanted),actual=new URL(value);
+  expected.searchParams.sort();actual.searchParams.sort();
+  return actual.href===expected.href;
+}
