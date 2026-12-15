@@ -14,16 +14,30 @@ are archived. Two shared catalogues and the previous Multimax archive are
 also excluded from coverage. Keep their historical scans, changes, company
 directory and social accounts. Archiving must never create a removal event.
 
+## Lifecell and Superbox checks on 15 December
+
 Use [Lifecell packages](https://www.lifecelldigital.com/paketler) once for
-fixed broadband. Attribute its offers to both Lifecell and KKTCELL. Ignore
-Superbox cards in the fixed view. Use the [Lifecell Superbox page](https://www.lifecelldigital.com/superbox-nedir)
-and [5G Evinde details](https://www.lifecelldigital.com/paketler/superbox-5g-evinde)
-as two required checks for one Lifecell FWA catalogue. Each check has an entry
-in `source_meta_json.pages`. A landing page may certify its link to the exact
-detail page without quoting prices. The detail page must yield priced tiers.
-An incomplete read or conflicting prices leave the catalogue unverified.
-The first successful read of each revised Lifecell catalogue establishes a
-baseline without comparing it to the old filtered pages.
+fixed broadband. Attribute its offers to both Lifecell and KKTCELL. Read each
+speed option within its own card and exclude Superbox cards. Peşin WiFi has
+an upfront price with no stated duration. Keep the amount and leave the
+monthly equivalent empty.
+
+Read [5G Evinde details](https://www.lifecelldigital.com/paketler/superbox-5g-evinde)
+for Lifecell prices. Check the [introduction](https://www.lifecelldigital.com/superbox-nedir)
+separately. It has no price cards or direct catalogue link. Its status appears
+in `source_meta_json.pages` with role `info` and is excluded from pricing and
+coverage totals. The pricing role refers only to the detail page.
+
+Compare the speed, commitment, bonus and monthly price of 5G Evinde against
+[KKTCELL](https://www.kktcell.com/superbox-nedir) within the same scan.
+Collapse repeated carousel cards by price ID. Store a conflicting pair as
+failed checks, retain the previous good snapshots and do not emit changes.
+If one page is unavailable, the other may report its own offers. An
+unconfirmed decrease in the number of speeds requires review. The first
+successful read of a revised Lifecell catalogue establishes a baseline.
+Earlier scan payloads remain historical evidence.
+
+For the optional fallback, see [local Chrome setup](local-chrome.md).
 
 ## Release verification
 
@@ -38,7 +52,7 @@ baseline without comparing it to the old filtered pages.
   their own price IDs. Compare Lifecell's rendered speed options, commitment
   periods and monthly or prepaid prices with the recorded catalogue. Verify
   that the admin panel counts a single Lifecell FWA source and shows the
-  state of the package detail alongside it. The official KKTCELL page remains
+  state of the introduction alongside the package detail. The official KKTCELL page remains
   an independent check.
 - Verify all nine [monitored ad pages](ad-scan-reliability.md) after the next
   scheduled run. The Xrealnet exclusion is specific to ad tracking. Telsim

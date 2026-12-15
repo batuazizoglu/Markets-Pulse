@@ -112,8 +112,10 @@ function homeBodyHtml(ctx){
     return (a.provider==='Turkcell Ev İnterneti'?0:1)-(b.provider==='Turkcell Ev İnterneti'?0:1)||(b.market_score||0)-(a.market_score||0);
   }).slice(0,isFwa?30:55).map(x=>{
     const speed=x.speed_down_mbps?nfmt(x.speed_down_mbps)+' Mbps':(x.data_limit_gb?nfmt(x.data_limit_gb)+' GB':'—');
-    const duration=(x.duration_months||1)+(x.bonus_months?(' + '+x.bonus_months+' hediye'):'')+' ay';
-    return '<tr><td><b>'+esc(x.brand||x.provider)+'</b><span class="detail-line">'+esc(x.name)+'</span></td><td>'+esc(speed)+'<span class="detail-line">'+esc(x.technology||'—')+'<br>'+esc(duration)+'</span></td><td><b>'+esc(money(x.effective_monthly_try))+'</b><span class="detail-line">aylık eşdeğer</span></td><td>'+esc(money(x.first_year_equiv_try))+'</td><td>'+esc(x.mbps_per_100tl==null?'—':nfmt(x.mbps_per_100tl,2))+'<span class="detail-line">Skor: '+esc(x.market_score==null?'—':x.market_score+'/100')+'</span></td></tr>';
+    const duration=x.duration_months?x.duration_months+(x.bonus_months?(' + '+x.bonus_months+' hediye'):'')+' ay':
+      x.duration_days?x.duration_days+' gün':'Süre yayımlanmıyor';
+    const prepaid=x.price_status==='prepaid'&&x.total_price_try>0;
+    return '<tr><td><b>'+esc(x.brand||x.provider)+'</b><span class="detail-line">'+esc(x.name)+'</span></td><td>'+esc(speed)+'<span class="detail-line">'+esc(x.technology||'—')+'<br>'+esc(duration)+'</span></td><td><b>'+esc(money(prepaid?x.total_price_try:x.effective_monthly_try))+'</b><span class="detail-line">'+(prepaid?'peşin tutar':'aylık eşdeğer')+'</span></td><td>'+esc(money(x.first_year_equiv_try))+'</td><td>'+esc(x.mbps_per_100tl==null?'—':nfmt(x.mbps_per_100tl,2))+'<span class="detail-line">Skor: '+esc(x.market_score==null?'—':x.market_score+'/100')+'</span></td></tr>';
   }).join('');
 
   let insight='';
@@ -131,7 +133,7 @@ function homeBodyHtml(ctx){
 
   return '<div class="grid">'+kpiHtml+'</div>'+insight+
     '<h2>'+(isFwa?'Superbox / Red Box Ürünleri':'Turkcell Ev İnterneti ve Pazar Benchmark')+'</h2>'+
-    '<table class="home-products"><colgroup><col class="product-name"><col class="product-specs"><col class="product-price"><col class="product-year"><col class="product-value"></colgroup><thead><tr><th>Marka / Ürün</th><th>Hız, Kota ve Süre</th><th>Efektif Aylık</th><th>12 Ay Eşdeğer</th><th>Mbps / 100 TL</th></tr></thead><tbody>'+(rows||'<tr><td colspan="5">Güncel ürün kaydı bulunmuyor.</td></tr>')+'</tbody></table>'+
+    '<table class="home-products"><colgroup><col class="product-name"><col class="product-specs"><col class="product-price"><col class="product-year"><col class="product-value"></colgroup><thead><tr><th>Marka / Ürün</th><th>Hız, Kota ve Süre</th><th>'+(products.some(x=>x.price_status==='prepaid')?'Fiyat':'Efektif Aylık')+'</th><th>12 Ay Eşdeğer</th><th>Mbps / 100 TL</th></tr></thead><tbody>'+(rows||'<tr><td colspan="5">Güncel ürün kaydı bulunmuyor.</td></tr>')+'</tbody></table>'+
     '<div class="pagebreak"></div><h2>Son '+esc(ctx.days)+' Günlük Değişiklikler</h2>'+
     '<table class="change-table"><thead><tr><th>Tarih / Sağlayıcı</th><th>Ürün / Hareket</th><th>Önce</th><th>Sonra</th></tr></thead><tbody>'+(changeRows||'<tr><td colspan="4">Anlamlı değişiklik yok.</td></tr>')+'</tbody></table>'+
     '<h2>Kaynak Sağlığı</h2><table class="source-health source-health-home"><thead><tr><th>Kaynak</th><th>Sağlayıcı</th><th>Durum</th><th>HTTP</th><th>Okunan</th><th>Yanıt</th></tr></thead><tbody>'+sourceRows+'</tbody></table>';

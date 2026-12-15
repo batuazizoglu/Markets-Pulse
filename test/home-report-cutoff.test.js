@@ -108,6 +108,11 @@ test('reports count independent home catalogues, preserve archived events and ke
   assert.equal(home.changes[0].source_slug,'primenet-home');
   assert.equal(fwa.sources.length,3);
   assert.deepEqual(fwa.home.products.map(p=>p.product_key),['current']);
+  const upfront={name:'Peşin WiFi',speed_down_mbps:10,total_price_try:1100,price_status:'prepaid'};
+  const fixedReport=renderReportHtml({...home,home:{...home.home,products:[upfront]}});
+  const priceRow=fixedReport.match(/Peşin WiFi.*?<\/tr>/)?.[0]||'';
+  assert.match(priceRow,/Süre yayımlanmıyor.*1\.100 TL.*peşin tutar/);
+  assert.doesNotMatch(priceRow,/1 ay|aylık eşdeğer/);
   const html=renderReportHtml(fwa);
   assert.match(html,/KKTCELL FWA/);
   assert.match(html,/1\.700 TL/);

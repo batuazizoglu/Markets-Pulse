@@ -1,9 +1,13 @@
 // These functions run in the page. Only read card-local pricing and speed
-// controls. A landing page can link to the detail without publishing prices.
-export function lifecellReady({detailUrl,hub}){
+// controls. The introduction has no price cards or direct catalogue link.
+export function lifecellReady({info}){
   const text=document.body?.innerText||'';
+  if(info){
+    const headings=[...document.querySelectorAll('h1,h2,h3')].filter(el=>!el.closest('nav,footer,aside,[hidden]'));
+    return headings.some(el=>/^Superbox(?: 5G)?$/i.test(el.innerText?.trim()))&&
+      headings.some(el=>/Superbox Nasıl Çalışır|Neden Superbox|Superbox nedir/i.test(el.innerText));
+  }
   if(/paket(?:ler| bilgileri) yükleniyor/i.test(text))return false;
-  if(hub&&/Superbox/i.test(text)&&[...document.querySelectorAll('a[href]')].some(a=>a.href===detailUrl))return true;
   return /\d\s*(?:TL|₺)/i.test(text)&&
     (document.querySelector('button.speed-button')!==null||
       [...document.querySelectorAll('select option')].some(option=>/Mbps|Mbit|GB|Sınırsız|Limitsiz/i.test(option.textContent))||
@@ -12,14 +16,14 @@ export function lifecellReady({detailUrl,hub}){
 
 // Use the same boundaries for native selects, custom menus and static cards.
 // Never use a whole page, accordion or FAQ as a price source.
-export function readLifecellCards({detailUrl,hub,detail,controlIndex}={}){
+export function readLifecellCards({detail,controlIndex}={}){
   const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
   const text=el=>clean(el?.innerText);
   const hasTier=raw=>/\d+\s*(?:Mbps|Mbit|GB)\b/i.test(raw);
   const controls='button.speed-button, select';
   const cardSelector='.home-internet-card,[data-package-card],.package-card,.package-row,.tariff-card,article,tr,[role="row"],li,a[href*="/paketler/"],a[href*="priceId="]';
   const ignored='footer,nav,aside,details,[hidden],[aria-hidden="true"],.faq,.ant-collapse,.ant-dropdown,[role="menu"]';
-  const pricing=raw=>/\d\s*(?:TL|₺)/i.test(raw)&&/\d+\s*Ay/i.test(raw);
+  const pricing=raw=>/\d\s*(?:TL|₺)/i.test(raw)&&(/\d+\s*Ay/i.test(raw)||(!detail&&/^Peşin WiFi\b/i.test(raw)));
   const all=[...document.querySelectorAll(controls)];
   const detailHeading=detail&&[...document.querySelectorAll('h1,h2,h3')].some(h=>/^Superbox 5G Evinde$/i.test(text(h)));
   const read=(card,control)=>{
@@ -50,6 +54,8 @@ export function readLifecellCards({detailUrl,hub,detail,controlIndex}={}){
   if(controlIndex!=null)return dynamic(all[controlIndex]);
   const choices=[];
   for(const [index,el] of all.entries()){
+    const header=el.closest('.home-internet-card')?.querySelector('.card-title');
+    if(!detail&&/^Superbox\b/i.test(text(header)))continue;
     const native=el.tagName==='SELECT';
     const options=native?[...el.options].filter(o=>!o.disabled&&o.value!==''&&/Mbps|Mbit|\bGB\b|Sınırsız|Limitsiz/i.test(o.textContent))
       .map(o=>({value:o.value,text:clean(o.textContent)})):[];
@@ -57,14 +63,15 @@ export function readLifecellCards({detailUrl,hub,detail,controlIndex}={}){
     const initial=dynamic(el);
     const expandable=!el.disabled&&el.matches('[aria-haspopup="menu"],[aria-haspopup="listbox"],[aria-expanded],.ant-dropdown-trigger');
     if(initial)choices.push({index,native,options,initial,expandable});
-    else if(detail&&hasTier(text(el)))throw new Error('Superbox hız kartı okunamadı');
+    else if(!el.closest(ignored)&&(detail&&hasTier(text(el))||el.closest('.home-internet-card')))throw new Error('Hız kartı okunamadı');
   }
   const cards=[];
   const candidates=[...document.querySelectorAll(cardSelector)].filter(el=>{
     if(el.closest(ignored)||el.querySelector(controls))return false;
     const raw=text(el);
     if(!hasTier(raw)){
-      if(detail&&el.matches('tr,[role="row"],.package-row')&&pricing(raw))throw new Error('Superbox paket satırında hız eksik');
+      if(detail&&el.matches('tr,[role="row"],.package-row,.package-card,[data-package-card]')&&
+        (pricing(raw)||/Superbox 5G Evinde/i.test(raw)))throw new Error('Superbox paket satırında hız eksik');
       return false;
     }
     if(detail&&el.matches('tr,[role="row"],.package-row,.package-card,[data-package-card],article')&&
@@ -77,9 +84,7 @@ export function readLifecellCards({detailUrl,hub,detail,controlIndex}={}){
     if(row)cards.push(row);
     else if(detail)throw new Error('Superbox paket satırı doğrulanamadı');
   }
-  const linked=hub&&[...document.querySelectorAll('a[href]')].some(a=>a.href===detailUrl&&!a.closest(ignored)&&
-    /Superbox/i.test(text(a.closest('.home-internet-card,[data-package-card],.package-card,article,section,li')||a.parentElement)));
-  return {choices,cards,linked};
+  return {choices,cards};
 }
 
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -134,7 +139,7 @@ async function settledSelection(page,context,choice,option){
 }
 
 export async function readLifecellVariants(page,context,superbox){
-  const {choices,cards,linked}=await page.evaluate(readLifecellCards,context);
+  const {choices,cards}=await page.evaluate(readLifecellCards,context);
   const matches=row=>/\bSuperbox\b/i.test(row.heading)===superbox;
   const variants=cards.filter(matches);
   let examined=0;
@@ -146,7 +151,8 @@ export async function readLifecellVariants(page,context,superbox){
       if(!await page.evaluate(chooseSpeed,{index}))throw new Error('Lifecell hız menüsü bulunamadı');
       const items=await menuOptions(page,expandable);
       await page.keyboard.press('Escape').catch(()=>{});
-      for(const text of items)if(text!==initial.option_text)options.push({text});
+      const speed=t=>t.replace(/\s+/g,'').replace(/İndirmeHızı$/i,'').toLowerCase();
+      for(const text of items)if(speed(text)!==speed(initial.option_text))options.push({text});
     }
     for(const option of options){
       const clicked=await page.evaluate(chooseSpeed,{index,value:option.value});
@@ -159,5 +165,5 @@ export async function readLifecellVariants(page,context,superbox){
       variants.push(row);examined++;
     }
   }
-  return {variants,linked,examined};
+  return {variants,examined};
 }

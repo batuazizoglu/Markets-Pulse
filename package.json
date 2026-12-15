@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
+    "local:chrome": "node scripts/local-chrome.js",
     "test": "node --test test/*.test.js",
     "preview:evidence": "node test/preview-evidence.js"
   },

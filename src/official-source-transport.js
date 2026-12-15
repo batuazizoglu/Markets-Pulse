@@ -3,6 +3,10 @@ import {captureTransportConfig} from './ad-capture-proxy.js';
 
 const transient=new Set(['UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','ETIMEDOUT','ECONNRESET','EAI_AGAIN','TIMEOUT']);
 const diagnosticCodes=new Set([...transient,'ECONNREFUSED','ENOTFOUND','CERT_HAS_EXPIRED','ERR_TLS_CERT_ALTNAME_INVALID','DEPTH_ZERO_SELF_SIGNED_CERT']);
+export function transientSourceError(error){
+  const code=reason(error);
+  return transient.has(code)?code:null;
+}
 function reason(error){
   if(error?.name==='TimeoutError')return 'TIMEOUT';
   const code=error?.cause?.code||error?.code;
@@ -51,7 +55,7 @@ export async function withOfficialSourceTransport(source,allowedHosts,read,{env=
       return {...result,meta:{...result.meta,transport:'proxy',direct_error:direct,...(target!==primary?{alternate:true}:{})}};
     }catch(error){
       const code=reason(error);
-      throw new Error('Resmi kaynak bağlantısı doğrudan ve proxy üzerinden tamamlanamadı'+(code?' ('+code+')':''));
+      throw Object.assign(new Error('Resmi kaynak bağlantısı doğrudan ve proxy üzerinden tamamlanamadı'+(code?' ('+code+')':'')),{code});
     }finally{await agent.destroy().catch(()=>{})}
   }
 }
