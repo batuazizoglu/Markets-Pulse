@@ -4,7 +4,10 @@ import {parseAmount as n, normalizeOffer as offer} from './isp-economics.js';
 import {parseISP, socialLinks, parseAlemPackages, parseFixnetCampaigns} from './isp-parsers.js';
 import {ISP_SCOPE, ISP_COMPANIES, EXTRA_HOME_SOURCES, LEGACY_COMPANIES, companyCoverage, socialDirectory} from './isp-registry.js';
 import {competitiveWindow} from './competitive-changes.js';
-import {withOfficialSourceTransport} from './official-source-transport.js';
+import {withOfficialSourceTransport,transientSourceError} from './official-source-transport.js';
+import {lifecellReady} from './lifecell-catalog.js';
+import {fixedPage,detailPage,infoUrl,popularPage,collectLifecellEvidence} from './local-chrome-pages.js';
+import {localChrome} from './local-chrome-broker.js';
 import {readOfficialHtml} from './official-source-browser.js';
 const PARSER_VERSION='home-isp-2';
 const compatibleSnapshot=(row,source)=>row?.source_meta_json?.parser_version===PARSER_VERSION&&
@@ -15,10 +18,12 @@ const trackedRecords=(products,meta)=>[...(products||[]),...(meta?.campaigns||[]
 const UA='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152 Safari/537.36';
 
 const LEGACY_SOURCES=[
-  {slug:'kktcell-home',provider:'Turkcell Ev İnterneti',name:'Kuzey Kıbrıs Turkcell Ev İnterneti',url:'https://www.lifecelldigital.com/paketler?altyapi=1&cat=other',aliases:['https://www.kktcell.com/internet-paketleri?type=turkcell-ev-interneti'],catalog_source:'lifecell-digital-home',coverage_note:'Eski Turkcell kategori sayfası boş. Güncel sabit internet paketleri Lifecell Digital resmî kataloğundan ortak izleniyor; teklifler bir kez sayılır.',technology:'Ev İnterneti',ownership_group:'Kuzey Kıbrıs Turkcell',parser:'kktcell'},
-  {slug:'kktcell-superbox',provider:'KKTCELL',name:'Kuzey Kıbrıs Turkcell Superbox',url:'https://www.kktcell.com/superbox-nedir',aliases:['https://www.kktcell.com/internet-paketleri','https://www.kktcell.com/internet-paketleri?type=superbox'],revision:3,coverage_note:'Güncel Superbox sayfasında yayımlanan popüler paketler izleniyor. Tam katalog Lifecell Digital kaynağında ayrıca izlenir.',technology:'5G FWA',ownership_group:'Kuzey Kıbrıs Turkcell',parser:'kktcell-superbox'},
-  {slug:'lifecell-digital-home',provider:'Turkcell Ev İnterneti',name:'Lifecell Digital Ev İnterneti',url:'https://www.lifecelldigital.com/paketler?altyapi=1&cat=other',technology:'WDSL / Fiber / Sabit Genişbant',ownership_group:'Lifecell Digital Ltd.',parser:'lifecell-dynamic'},
-  {slug:'lifecell-digital-superbox',provider:'KKTCELL',name:'Lifecell Digital Superbox',url:'https://www.lifecelldigital.com/paketler?altyapi=2',revision:2,technology:'4.5G FWA',ownership_group:'Lifecell Digital Ltd.',parser:'lifecell-superbox-dynamic'},
+  {slug:'kktcell-home',provider:'Turkcell Ev İnterneti',name:'Kuzey Kıbrıs Turkcell Ev İnterneti',url:fixedPage.url,catalog_source:'lifecell-digital-home',coverage_note:'Sabit internet paketleri Lifecell Digital ile ortak katalogdan bir kez izlenir.',technology:'Ev İnterneti',ownership_group:'Kuzey Kıbrıs Turkcell',parser:'kktcell'},
+  {...popularPage,provider:'KKTCELL',name:'Kuzey Kıbrıs Turkcell Superbox',coverage_note:'KKTCELL sayfasındaki popüler Superbox paketleri izlenir.',technology:'5G FWA',ownership_group:'Kuzey Kıbrıs Turkcell',parser:'kktcell-superbox'},
+  {...fixedPage,provider:'Turkcell Ev İnterneti',name:'Lifecell Digital Ev İnterneti',technology:'WDSL / Fiber / Sabit Genişbant',ownership_group:'Lifecell Digital Ltd.',parser:'lifecell-dynamic'},
+  {...detailPage,provider:'KKTCELL',name:'Lifecell Superbox 5G Evinde',info_url:infoUrl,
+    coverage_note:'Fiyatlar paket detayından alınır. Tanıtım sayfasının erişimi ayrı izlenir.',
+    technology:'5G FWA',ownership_group:'Lifecell Digital Ltd.',parser:'lifecell-superbox-dynamic'},
   {slug:'extend-wdsl',provider:'Extend',name:'Extend WDSL',url:'https://www.extendbroadband.com/urunler-wdsl.php',technology:'WDSL',ownership_group:'Arınet Security & Internet Consultancy Ltd.',parser:'extend-table',revision:2},
   {slug:'extend-fiber',provider:'Extend',name:'Extend FiberNET',url:'https://www.extendbroadband.com/urunler-fibernet.php',technology:'Fiber',ownership_group:'Arınet Security & Internet Consultancy Ltd.',parser:'extend-table',revision:2},
   {slug:'telsim-home',provider:'Telsim',name:'Vodafone Evde İnternet',url:'https://www.kktctelsim.com/tr/internet/evde-internet-ve-red-box/vodafone-evde-internet',technology:'WDSL / ADSL',ownership_group:'KKTC Telsim',parser:'telsim-home',revision:2},
@@ -34,6 +39,7 @@ export const HOME_INTERNET_SOURCES=[
   ...LEGACY_SOURCES.map(s=>({...s,company_ids:LEGACY_COMPANIES[s.slug]||[]})),
   ...EXTRA_HOME_SOURCES
 ];
+export const isMonitoredHomeSource=s=>!s.retired&&!s.catalog_source&&s.status!=='archived'&&s.status!=='shared';
 const officialSourceHosts=new Set(HOME_INTERNET_SOURCES.flatMap(s=>[s.url,s.fetch_url||s.url,...(s.fallback_urls||[])].map(u=>new URL(u).hostname)));
 
 const TRACK_FIELDS=[
@@ -59,6 +65,7 @@ const TRACK_FIELDS=[
 function clean(v){return String(v||'').replace(/\u00a0/g,' ').replace(/\s+/g,' ').trim()}
 function keyPart(v){return clean(v).toLocaleLowerCase('tr-TR').replace(/[^a-z0-9çğıöşü]+/gi,'-').replace(/^-|-$/g,'')}
 function round(v,d=2){if(v==null||!Number.isFinite(Number(v)))return null;const p=10**d;return Math.round(Number(v)*p)/p}
+const validTryAmount=/^(?:\d+|\d{1,3}(?:\.\d{3})+)(?:,\d{1,2})?$/;
 const SUPERBOX_PAGE_CHROME=/görme engelliler için erişilebilirliği etkinleştirin|erişilebilirlik menüsünü aç|web sitesinin sayfa yapısını aç/i;
 const superboxTechnology=text=>/\b5G\b/i.test(text)&&!/4[.,]5G/i.test(text)?'5G FWA':'4.5G FWA';
 function validSourceProduct(source,product){
@@ -67,42 +74,72 @@ function validSourceProduct(source,product){
   return /^Superbox(?:\s|$)/i.test(name)&&!SUPERBOX_PAGE_CHROME.test(name+' '+clean(product?.raw_text));
 }
 
+// Server HTML and the optional Chrome helper supply the same public fields.
+// Prices, durations, keys and destination URLs are derived here in both paths.
+function parsePopularCards(source,cards){
+  if(!Array.isArray(cards)||!cards.length||cards.length>100)return [];
+  const byId=new Map(),tiers=new Set();
+  for(const card of cards){
+    if(!card||!['id','name','benefits','amount','unit'].every(k=>typeof card[k]==='string'&&card[k].length<=240&&!/[<>]/.test(card[k])))return [];
+    const {id,name,benefits,amount,unit}=card;
+    const raw=[name,benefits,amount,unit].join(' ');
+    const terms=[...benefits.matchAll(/(\d+)\s*Ay\s*Taahhüt/ig)];
+    const speeds=[...benefits.matchAll(/(\d+(?:[.,]\d+)?)\s*Mbps/ig)];
+    const duration=Number(terms[0]?.[1]),speed=n(speeds[0]?.[1]),price=n(amount);
+    if(!/^\d{1,15}$/.test(id)||!validSourceProduct(source,{name,raw_text:raw})||
+      !/^TL\s*\/\s*AY$/i.test(unit)||!validTryAmount.test(amount)||!(price>0)||
+      terms.length!==1||!duration||speeds.length>1||(/^Superbox 5G Evinde$/i.test(name)&&!(speed>0)))return [];
+    const previous=byId.get(id);
+    if(previous){
+      if(previous.name!==name||previous.speed_down_mbps!==speed||previous.duration_months!==duration||
+        previous.price_monthly_try!==price||previous.technology!==superboxTechnology(name+' '+benefits))return [];
+      continue;
+    }
+    const tier=JSON.stringify([name,speed,duration]);
+    if(tiers.has(tier))return [];
+    tiers.add(tier);
+    byId.set(id,offer({source_slug:source.slug,provider:'KKTCELL',brand:'Superbox',product_family:'fwa',ownership_group:source.ownership_group,
+      source_url:source.url,product_url:'https://online.lifecelldigital.com/ev-interneti-basvurusu?priceId='+id,
+      name,technology:superboxTechnology(name+' '+benefits),speed_down_mbps:speed,speed_up_mbps:null,
+      data_limit_gb:null,unlimited:/Sınırsız/i.test(name)?true:null,duration_months:duration,bonus_months:0,price_monthly_try:price,
+      install_fee_try:null,features:['KKTCELL popüler paket seçkisi'],raw_text:raw,product_key:[source.slug,id,duration].join('|')}));
+  }
+  return [...byId.values()];
+}
+
 function parseKktcell(html,source){
   const $=cheerio.load(html);$('script,style,noscript,svg').remove();
   const superboxOnly=source.parser==='kktcell-superbox';
   const out=[],seen=new Map();
   let ambiguous=false;
   const add=row=>{
-    const old=seen.get(row.product_key);
-    if(!old){seen.set(row.product_key,row);out.push(row);return}
-    if(superboxOnly&&['name','speed_down_mbps','price_monthly_try'].some(key=>old[key]!==row[key]))ambiguous=true;
+    const key=superboxOnly?row.product_key.split('|')[1]:row.product_key;
+    const old=seen.get(key);
+    if(!old){seen.set(key,row);out.push(row);return}
+    if(superboxOnly&&['name','speed_down_mbps','price_monthly_try','duration_months'].some(key=>old[key]!==row[key]))ambiguous=true;
   };
   const priceId=href=>{
     try{
       const url=new URL(href,source.url),id=url.searchParams.get('priceId');
-      return url.origin==='https://online.lifecelldigital.com'&&/^\d+$/.test(id)?id:null;
+      return url.origin==='https://online.lifecelldigital.com'&&!url.username&&!url.password&&
+        url.searchParams.getAll('priceId').length===1&&/^\d+$/.test(id)?id:null;
     }catch{return null}
   };
   // The current Superbox hub uses separate title, price and commitment fields.
   // 4.5G/5G is a radio generation, not an advertised Mbps speed.
   if(superboxOnly&&$('a.c-home-superbox-pack').length){
-    $('a.c-home-superbox-pack').each((_,el)=>{
-      const card=$(el),name=clean(card.find('.c-h-pack-title').text()),raw=clean(card.text());
-      const price=n(clean(card.find('.active-price > span').first().text()));
-      const benefitsNode=card.find('.c-h-pack-benefits').clone();benefitsNode.find('*').append(' ');
-      const benefits=clean(benefitsNode.text());
-      const duration=benefits.match(/(\d+)\s*Ay\s*Taahhüt/i),speed=benefits.match(/(\d+(?:[.,]\d+)?)\s*Mbps/i);
-      const product_url=card.attr('href'),id=priceId(product_url);
-      if(!id||!validSourceProduct(source,{name,raw_text:raw})||!(price>0)||!(Number(duration?.[1])>0)){ambiguous=true;return}
-      const key=[source.slug,id,Number(duration[1])].join('|');
-      add(offer({source_slug:source.slug,provider:'KKTCELL',brand:'Superbox',product_family:'fwa',ownership_group:source.ownership_group,
-        source_url:source.url,product_url,name,technology:superboxTechnology(name+' '+benefits),
-        speed_down_mbps:speed?n(speed[1]):null,speed_up_mbps:null,data_limit_gb:null,unlimited:/Sınırsız/i.test(name)?true:null,
-        duration_months:Number(duration[1]),bonus_months:0,price_monthly_try:price,install_fee_try:null,
-        features:['Popüler paket seçkisi; tam katalog ayrıca izlenir'],raw_text:raw,
-        product_key:key}));
+    const cards=$('a.c-home-superbox-pack').toArray().map(el=>{
+      const card=$(el);
+      const field=selector=>{
+        const nodes=card.find(selector);
+        if(nodes.length!==1)return null;
+        const copy=nodes.clone();copy.find('*').append(' ');
+        return clean(copy.text());
+      };
+      return {id:priceId(card.attr('href')),name:field('.c-h-pack-title'),benefits:field('.c-h-pack-benefits'),
+        amount:field('.active-price > span'),unit:field('.active-price > sup')};
     });
-    return ambiguous?[]:out;
+    return parsePopularCards(source,cards);
   }
   $('a').each((_,el)=>{
     const link=$(el).clone();link.find('*').append(' ');
@@ -133,7 +170,7 @@ function parseKktcell(html,source){
     const technology=isSuperbox?superboxTechnology(raw):(/Dedike WiFi|Life|WiFi|GNÇ|Kıdemli|Oyuncu|Premium/i.test(raw)?'Sabit Genişbant':'Ev İnterneti');
     const product_url=$(el).attr('href')||null;
     const id=priceId(product_url);
-    if(superboxOnly&&(!id||!durM||!Number(durM[1])||!(n(priceM[1])>0))){ambiguous=true;return}
+    if(superboxOnly&&(!id||(/^Superbox 5G Evinde$/i.test(name)&&!speedM)||!durM||!Number(durM[1])||!(n(priceM[1])>0))){ambiguous=true;return}
     const duration=durM?Number(durM[1]):annual?12:1;
     const row=offer({
       source_slug:source.slug,provider:isSuperbox?'KKTCELL':'Turkcell Ev İnterneti',brand:isSuperbox?'Superbox':'Turkcell Ev İnterneti',product_family:isSuperbox?'fwa':'fixed',ownership_group:source.ownership_group,source_url:source.url,
@@ -374,13 +411,16 @@ function discoveryMeta(html,source){
 let lifecellBrowserPromise=null;
 let browserQueue=Promise.resolve();
 function serialBrowserFetch(run){const result=browserQueue.then(run,run);browserQueue=result.catch(()=>{});return result}
+function launchPricingBrowser(extraArgs=[]){
+  return puppeteer.launch({
+    headless:true,
+    ...(process.env.PUPPETEER_EXECUTABLE_PATH?{executablePath:process.env.PUPPETEER_EXECUTABLE_PATH}:{}),
+    args:['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote',...extraArgs]
+  });
+}
 async function getLifecellBrowser(){
   if(!lifecellBrowserPromise){
-    const launch=puppeteer.launch({
-      headless:true,
-      ...(process.env.PUPPETEER_EXECUTABLE_PATH?{executablePath:process.env.PUPPETEER_EXECUTABLE_PATH}:{}),
-      args:['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote']
-    }).then(browser=>{
+    const launch=launchPricingBrowser().then(browser=>{
       browser.once('disconnected',()=>{if(lifecellBrowserPromise===launch)lifecellBrowserPromise=null});
       return browser;
     }).catch(e=>{if(lifecellBrowserPromise===launch)lifecellBrowserPromise=null;throw e});
@@ -391,92 +431,77 @@ async function getLifecellBrowser(){
 async function wait(ms){return new Promise(r=>setTimeout(r,ms))}
 
 export function parseDynamicLifecellVariant(source,variant,isSuperbox=false){
-  const raw=clean(variant.card_text);
-  const selected=clean(variant.option_text);
-  if(SUPERBOX_PAGE_CHROME.test([variant.heading,selected,raw].map(clean).join(' ')))return [];
-  // The SPA can briefly expose the other infrastructure's default catalog.
-  if(isSuperbox!==/\bSuperbox\b/i.test(clean(variant.heading)||raw))return [];
-  const speedMatch=selected.match(/(\d+(?:[.,]\d+)?)\s*(?:Mbps|Mbit|Mb)\b/i)
-    ||raw.match(/(\d+(?:[.,]\d+)?)\s*(?:Mbps|Mbit|Mb)(?:'e kadar)?/i);
-  const speed=speedMatch?n(speedMatch[1]):null;
-  const dataMatch=selected.match(/(\d+(?:[.,]\d+)?)\s*GB\b/i)||raw.match(/(\d+(?:[.,]\d+)?)\s*GB\b/i);
-  const dataLimit=dataMatch?n(dataMatch[1]):null;
-  const unlimited=/sınırsız|limitsiz/i.test(raw);
-  if(speed==null&&!isSuperbox)return [];
-
-  let name=clean(variant.heading);
-  if(!name||name.length<2||/^\d/.test(name)||/^(Mbps|Hız|Seçiniz|Paket)$/i.test(name)){
-    const known=raw.match(/(GNÇ[^\d]{0,40}|Merkezi[^\d]{0,30}|Standart Paket[^\d]{0,30}|Aile Paketi[^\d]{0,30}|Pro Paket[^\d]{0,30}|Oyuncu Paketi[^\d]{0,30}|[A-Za-zÇĞİÖŞÜçğıöşü][A-Za-zÇĞİÖŞÜçğıöşü '\-]{2,45}Paket(?:i)?)/i);
-    name=known?clean(known[1]):(isSuperbox?'Superbox '+(speed?speed+' Mbps':dataLimit?dataLimit+' GB':unlimited?'Sınırsız':'Paket'):('Lifecell Digital '+speed+' Mbps'));
-  }
-  name=name.replace(/\s+\d+(?:[.,]\d+)?\s*(?:Mbps|Mbit).*$/i,'').trim();
-  if(isSuperbox&&!/Superbox/i.test(name))name='Superbox '+name;
-
-  const technology=isSuperbox?superboxTechnology(name+' '+raw):(/fiber/i.test(raw)?'Fiber':(/vdsl/i.test(raw)?'VDSL':(/adsl/i.test(raw)?'ADSL':'WDSL / Sabit Genişbant')));
-  const bonusM=raw.match(/\+\s*(\d+)\s*Ay\s*Hediye/i);
-  const bonusDefault=bonusM?Number(bonusM[1]):0;
+  const raw=clean(variant.card_text),selected=clean(variant.option_text);
+  const name=clean(variant.heading).replace(/\s+\d+(?:[.,]\d+)?\s*(?:Mbps|Mbit)\b.*$/i,'').trim();
+  if(!name||name.length>130||SUPERBOX_PAGE_CHROME.test([name,selected,raw].join(' ')))return [];
+  // /paketler can contain both product families. Never classify an entire
+  // mixed section by its first heading.
+  if(isSuperbox!==/^Superbox\b/i.test(name)||(!isSuperbox&&/\bSuperbox\b/i.test(raw)))return [];
+  const speedPattern=/(\d+(?:[.,]\d+)?)\s*(?:Mbps|Mbit|Mb)\b/i;
+  const quotaPattern=/(\d+(?:[.,]\d+)?)\s*GB\b/i;
+  // A native select can expose all option labels in the card text. A lone
+  // visible speed, however, must agree with the selected option.
+  const selectedSpeed=n(selected.match(speedPattern)?.[1]);
+  const speeds=new Set([...raw.matchAll(new RegExp(speedPattern,'gi'))].map(m=>n(m[1])));
+  if((selectedSpeed&&speeds.size&&!speeds.has(selectedSpeed))||(!selectedSpeed&&speeds.size>1))return [];
+  const speed=selectedSpeed??speeds.values().next().value??null;
+  const quota=isSuperbox?n((selected.match(quotaPattern)||raw.match(quotaPattern))?.[1]):null;
+  const unlimited=isSuperbox?/sınırsız|limitsiz/i.test(raw)||null:!/kota|GB\s*kotalı/i.test(raw);
+  if(!speed&&!(isSuperbox&&(quota||unlimited)))return [];
+  const technology=isSuperbox?superboxTechnology(name+' '+raw):(/fiber/i.test(raw)?'Fiber':/vdsl/i.test(raw)?'VDSL':/adsl/i.test(raw)?'ADSL':'WDSL / Sabit Genişbant');
   const freeInstall=/ücretsiz\s+kurulum|kurulum\s+ücretsiz/i.test(raw);
-
+  const terms=[...raw.matchAll(/\b(\d{1,2})\s*Ay(?:lık)?(?:\s*\+\s*(\d+)\s*Ay\s*Hediye)?\s*(?:(?:Taahhütlü|Taahhüt|Kontratlı|Peşin|Abonelik|Paket|Fiyatı?)\s*)*(?:(?:Ücretsiz\s+Kurulum|Kurulum\s+Ücretsiz)\s*)?[:\-]?\s*(\d[\d.]*(?:,\d+)?)\s*(?:TL|₺)(\s*(?:\/\s*Ay|Aylık|Ayda))?/ig)];
+  // The unfiltered catalogue quotes an upfront amount without a duration.
+  // Never amortize it over an assumed month or rank it with monthly plans.
+  if(!isSuperbox&&/^Peşin WiFi$/i.test(name)&&!terms.length){
+    const prepaid=raw.match(/^Peşin WiFi\s+\d+\s*Mbps(?:\s+İndirme Hızı)?\s+(\d[\d.]*(?:,\d+)?)\s*TL(?:\s+İncele)?$/i);
+    const total=n(prepaid?.[1]);
+    if(!(total>0)||!validTryAmount.test(prepaid[1]))return [];
+    return [offer({source_slug:source.slug,provider:source.provider,ownership_group:source.ownership_group,
+      source_url:source.url,product_url:source.url,name,technology,speed_down_mbps:speed,
+      total_price_try:total,price_status:'prepaid',raw_text:raw,features:['Peşin ödeme'],
+      product_key:[source.slug,keyPart(name),speed,'prepaid'].join('|')})];
+  }
+  // Some price cards put the price before the term. Require a single
+  // explicit term and currency. Never substitute a one-month default.
+  if(!terms.length){
+    const reversed=raw.match(/(\d[\d.]*(?:,\d+)?)\s*(?:TL|₺)(\s*(?:\/\s*Ay|Aylık|Ayda))?\s+(\d{1,2})\s*Ay/i);
+    if(reversed)terms.push([reversed[0],reversed[3],null,reversed[1],reversed[2]]);
+  }
+  if(terms.length!==[...raw.matchAll(/\d\s*(?:TL|₺)/ig)].length)return [];
   const rows=[];
-  const seenTerms=new Set();
-
-  const monthlyTerms=[...raw.matchAll(/(1|3|4|6|12|14|24)\s*Ay(?:lık|\s+Kontratlı|\s+Paket)?[^₺\d]{0,55}(?:₺\s*)?(\d[\d.]*(?:,\d+)?)\s*(?:TL|₺)\s*\/\s*Ay/ig)];
-  for(const m of monthlyTerms){
-    const duration=Number(m[1]),price=n(m[2]);
-    const key=duration+'|m|'+price;if(seenTerms.has(key))continue;seenTerms.add(key);
+  for(const [,months,gift,amount,perMonth] of terms){
+    const duration=Number(months),bonus=Number(gift||0),price=n(amount);
+    if(!(price>0&&duration>0)||!validTryAmount.test(amount))return [];
+    const mode=perMonth?'monthly':'total';
     rows.push(offer({
-      source_slug:source.slug,provider:isSuperbox?'KKTCELL':'Turkcell Ev İnterneti',brand:isSuperbox?'Superbox':'Turkcell Ev İnterneti',product_family:isSuperbox?'fwa':'fixed',ownership_group:source.ownership_group,source_url:source.url,
-      name,technology,speed_down_mbps:speed,speed_up_mbps:null,data_limit_gb:isSuperbox?dataLimit:null,unlimited:isSuperbox?unlimited:!/kota|GB\s*kotalı/i.test(raw),
-      duration_months:duration,bonus_months:bonusDefault,price_monthly_try:price,install_fee_try:freeInstall?0:null,
-      features:[freeInstall?'Ücretsiz kurulum':null,bonusDefault?bonusDefault+' ay hediye':null,'Hız dropdown fiyatı'].filter(Boolean),
+      source_slug:source.slug,provider:source.provider,brand:isSuperbox?'Superbox':source.provider,
+      product_family:isSuperbox?'fwa':'fixed',ownership_group:source.ownership_group,source_url:source.url,product_url:source.url,
+      name,technology,speed_down_mbps:speed,speed_up_mbps:null,data_limit_gb:quota,unlimited:quota?false:unlimited,
+      duration_months:duration,bonus_months:bonus,install_fee_try:freeInstall?0:null,
+      ...(perMonth?{price_monthly_try:price}:{total_price_try:price}),
+      features:[freeInstall?'Ücretsiz kurulum':null,bonus?bonus+' ay hediye':null].filter(Boolean),
       raw_text:raw.slice(0,1400),
-      product_key:[source.slug,keyPart(name),speed,duration,'monthly'].join('|')
+      product_key:[source.slug,keyPart(name),speed,...(quota?[quota+'gb']:[]),duration,mode].join('|')
     }));
-  }
-
-  const totalTerms=[...raw.matchAll(/(1|3|4|6|12|14|24)\s*Ay(?:lık)?[^₺\d]{0,55}(?:₺\s*)?(\d[\d.]*(?:,\d+)?)\s*(?:TL|₺)(?!\s*\/\s*Ay)/ig)];
-  for(const m of totalTerms){
-    const duration=Number(m[1]),total=n(m[2]);
-    const key=duration+'|t|'+total;if(seenTerms.has(key))continue;seenTerms.add(key);
-    rows.push(offer({
-      source_slug:source.slug,provider:isSuperbox?'KKTCELL':'Turkcell Ev İnterneti',brand:isSuperbox?'Superbox':'Turkcell Ev İnterneti',product_family:isSuperbox?'fwa':'fixed',ownership_group:source.ownership_group,source_url:source.url,
-      name,technology,speed_down_mbps:speed,speed_up_mbps:null,data_limit_gb:isSuperbox?dataLimit:null,unlimited:isSuperbox?unlimited:!/kota|GB\s*kotalı/i.test(raw),
-      duration_months:duration,bonus_months:bonusDefault,total_price_try:total,install_fee_try:freeInstall?0:null,
-      features:[freeInstall?'Ücretsiz kurulum':null,bonusDefault?bonusDefault+' ay hediye':null,'Hız dropdown fiyatı'].filter(Boolean),
-      raw_text:raw.slice(0,1400),
-      product_key:[source.slug,keyPart(name),speed,duration,'total'].join('|')
-    }));
-  }
-
-  if(!rows.length){
-    const priceM=raw.match(/(?:₺\s*)?(\d[\d.]*(?:,\d+)?)\s*(?:TL|₺)(?:\s*\/\s*Ay)?/i);
-    if(priceM){
-      const durationM=raw.match(/(1|3|4|6|12|14|24)\s*Ay/i);
-      const duration=durationM?Number(durationM[1]):1;
-      rows.push(offer({
-        source_slug:source.slug,provider:isSuperbox?'KKTCELL':'Turkcell Ev İnterneti',brand:isSuperbox?'Superbox':'Turkcell Ev İnterneti',product_family:isSuperbox?'fwa':'fixed',ownership_group:source.ownership_group,source_url:source.url,
-        name,technology,speed_down_mbps:speed,speed_up_mbps:null,data_limit_gb:isSuperbox?dataLimit:null,unlimited:isSuperbox?unlimited:!/kota|GB\s*kotalı/i.test(raw),
-        duration_months:duration,bonus_months:bonusDefault,price_monthly_try:n(priceM[1]),install_fee_try:freeInstall?0:null,
-        features:[freeInstall?'Ücretsiz kurulum':null,bonusDefault?bonusDefault+' ay hediye':null,'Hız dropdown fiyatı'].filter(Boolean),
-        raw_text:raw.slice(0,1400),
-        product_key:[source.slug,keyPart(name),speed,duration,'fallback'].join('|')
-      }));
-    }
   }
   return rows;
 }
 
-async function openLifecellCatalog(source){
+async function openLifecellCatalog(source,context){
   const expected=new URL(source.url);
   const allowed=raw=>{
     try{
       const url=new URL(raw);
       return url.origin===expected.origin&&!url.username&&!url.password&&url.pathname===expected.pathname&&
-        [...expected.searchParams].every(([key,value])=>url.searchParams.get(key)===value);
+        url.search===expected.search;
     }catch{return false}
   };
   for(let attempt=1;attempt<=2;attempt++){
-    const browser=await getLifecellBrowser();
+    // Retry a navigation transport failure once over HTTPS with HTTP/1.1.
+    // Use an isolated browser so the other providers keep their normal settings.
+    const retry=attempt===2;
+    const browser=retry?await launchPricingBrowser(['--disable-http2']):await getLifecellBrowser();
     let page,response;
     try{
       page=await browser.newPage();
@@ -494,205 +519,95 @@ async function openLifecellCatalog(source){
       // SPA. Require the selected catalog's actual controls and prices.
       response=await page.goto(source.url,{waitUntil:'domcontentloaded',timeout:30000});
       if(!response?.ok())throw new Error('HTTP '+response?.status());
-      if(!allowed(response.url()))throw new Error('Lifecell paket filtresi doğrulanamadı');
-      await page.waitForFunction(()=>{
-        const text=document.body?.innerText||'';
-        return !/paketler yükleniyor/i.test(text)&&/\d\s*(?:TL|₺)/i.test(text)&&
-          (document.querySelector('button.speed-button')!==null||
-            [...document.querySelectorAll('select option')].some(option=>/Mbps|Mbit|GB|Sınırsız|Limitsiz/i.test(option.textContent)));
-      },{timeout:20000});
-      if(!allowed(page.url()))throw new Error('Lifecell paket filtresi doğrulanamadı');
-      return {page,httpStatus:response.status(),attempt};
+      if(!allowed(response.url()))throw new Error('Lifecell sayfa adresi doğrulanamadı');
+      await page.waitForFunction(lifecellReady,{timeout:20000},context);
+      if(!allowed(page.url()))throw new Error('Lifecell sayfa adresi doğrulanamadı');
+      return {page,httpStatus:response.status(),attempt,retryBrowser:retry?browser:null};
     }catch(error){
       await page?.close().catch(()=>{});
-      const transient=!response&&(error?.name==='TimeoutError'||/net::ERR_(?:CONNECTION_TIMED_OUT|TIMED_OUT|CONNECTION_RESET)|Target closed|Connection closed/i.test(error?.message));
+      if(retry)await browser.close().catch(()=>{});
+      const transient=!response&&(error?.name==='TimeoutError'||/net::ERR_(?:HTTP2_PROTOCOL_ERROR|CONNECTION_TIMED_OUT|TIMED_OUT|CONNECTION_RESET)|Target closed|Connection closed/i.test(error?.message));
       if(attempt===1&&transient)continue;
       const stage=response?.ok()?'Paketlerin yüklenmesi':'Lifecell sayfa açılışı';
-      throw Object.assign(new Error(stage+': '+error.message),{httpStatus:response?.status()});
+      throw Object.assign(new Error(stage+': '+error.message),{httpStatus:response?.status(),attempt,transient});
     }
   }
 }
 
-async function fetchLifecellDynamic(source){
-  const isSuperbox=source.parser==='lifecell-superbox-dynamic';
-  const t0=Date.now();let page,httpStatus,attempt;
-  try{
-    ({page,httpStatus,attempt}=await openLifecellCatalog(source));
-    await page.evaluate(async()=>{
-      let y=0,max=Math.max(document.body.scrollHeight,document.documentElement.scrollHeight);
-      while(y<max&&y<45000){y+=900;window.scrollTo(0,y);await new Promise(r=>setTimeout(r,80));max=Math.max(max,document.body.scrollHeight)}
-      window.scrollTo(0,0);
-    }).catch(()=>{});
-    await wait(800);
-
-    const selectInfo=await page.evaluate(()=>{
-      const all=[...document.querySelectorAll('select')];
-      const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
-      const nearestCard=s=>{
-        const explicit=s.closest('.home-internet-card,[data-package-card],article');
-        if(explicit)return explicit;
-        let el=s;
-        for(let i=0;i<8&&el;i++,el=el.parentElement){
-          if(el===document.body||el===document.documentElement)break;
-          const t=clean(el.innerText);
-          if(t.length>=50&&t.length<=3500&&/(TL|₺|Mbps|Mbit)/i.test(t))return el;
-        }
-        return s.parentElement;
-      };
-      return all.map((s,idx)=>{
-        const card=nearestCard(s);
-        return {
-          idx,
-          id:s.id||null,name:s.name||null,cls:s.className||null,
-          options:[...s.options].map(o=>({value:o.value,text:clean(o.textContent),disabled:o.disabled})),
-          card_text:clean(card?.innerText||'').slice(0,2500)
-        };
-      });
-    });
-
-    const speedSelects=selectInfo.filter(s=>{
-      const opts=s.options.filter(o=>!o.disabled&&String(o.value||'')!=='');
-      const speedish=opts.filter(o=>/\b\d+(?:[.,]\d+)?\s*(?:Mbps|Mbit|Mb|GB)\b/i.test(o.text)||/Sınırsız|Limitsiz/i.test(o.text));
-      return speedish.length>=1 || (opts.length>=2 && /Mbps|Mbit|GB|hız|kota|sınırsız|limitsiz/i.test(s.card_text));
-    });
-
-    const customDiagnostic=await page.evaluate(()=>{
-      const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
-      const visible=el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>5&&r.height>5&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity||1)>0};
-      const selectors='button,[role="combobox"],[aria-haspopup="listbox"],[aria-haspopup="menu"],[class*="dropdown"],[class*="select"],input';
-      const all=[...document.querySelectorAll(selectors)].filter(visible);
-      const rows=[];
-      for(const el of all){
-        const text=clean(el.innerText||el.value||el.getAttribute('aria-label')||el.getAttribute('placeholder'));
-        let p=el;let context='';
-        for(let i=0;i<5&&p;i++,p=p.parentElement){const t=clean(p.innerText);if(t.length>=20&&t.length<=1000){context=t;if(/Mbps|Mbit|hız|paket|TL|₺/i.test(t))break}}
-        if(/Mbps|Mbit|hız|paket/i.test(text+' '+context)){
-          rows.push({tag:el.tagName,id:el.id||null,cls:String(el.className||'').slice(0,180),role:el.getAttribute('role'),aria:el.getAttribute('aria-haspopup'),text:text.slice(0,180),context:context.slice(0,500)});
-        }
-      }
-      const body=clean(document.body.innerText);
-      return {candidates:rows.slice(0,80),body_speed_samples:(body.match(/.{0,45}\b\d+(?:[.,]\d+)?\s*(?:Mbps|Mbit|Mb).{0,90}/ig)||[]).slice(0,30)};
-    });
-
-    const variants=[];
-    for(const si of speedSelects){
-      const opts=si.options.filter(o=>!o.disabled && String(o.value||'')!=='' && !/seçiniz|choose|hız seç/i.test(o.text));
-      for(const opt of opts){
-        const result=await page.evaluate(({idx,value})=>{
-          const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
-          const selects=[...document.querySelectorAll('select')],s=selects[idx];
-          if(!s)return {ok:false};
-          const setter=Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value')?.set;
-          try{setter?setter.call(s,value):(s.value=value)}catch{s.value=value}
-          s.dispatchEvent(new Event('input',{bubbles:true}));
-          s.dispatchEvent(new Event('change',{bubbles:true}));
-          return {ok:true};
-        },{idx:si.idx,value:opt.value});
-        if(!result?.ok)continue;
-        await wait(650);
-        await page.waitForNetworkIdle({idleTime:300,timeout:1800}).catch(()=>{});
-        const v=await page.evaluate(({idx,optionText})=>{
-          const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
-          const s=[...document.querySelectorAll('select')][idx];
-          if(!s)return null;
-          let card=s;
-          for(let i=0;i<8&&card;i++,card=card.parentElement){
-            const t=clean(card.innerText);
-            if(t.length>=50&&t.length<=3500&&/(TL|₺|Mbps|Mbit)/i.test(t))break;
-          }
-          const headings=card?[...card.querySelectorAll('h1,h2,h3,h4,h5,h6,.title,.card-title,strong,b')]:[];
-          const heading=headings.map(x=>clean(x.textContent)).find(t=>t.length>=3&&t.length<=100&&!/^\d/.test(t)&&!/(TL|₺|Mbps|Mbit|Ay$)/i.test(t))||'';
-          return {option_text:optionText,selected_value:s.value,heading,card_text:clean(card?.innerText||'').slice(0,3500)};
-        },{idx:si.idx,optionText:opt.text});
-        if(v)variants.push(v);
-      }
+function lifecellProducts(source,evidence,local){
+  const detail=source.slug===detailPage.slug;
+  const variants=evidence?.variants;
+  if(!Array.isArray(variants)||!variants.length||variants.length>150)throw new Error('Paket listesi doğrulanamadı');
+  const unique=new Map();
+  for(const v of variants){
+    if(!v||typeof v.heading!=='string'||typeof v.card_text!=='string'||typeof v.option_text!=='string'||
+      v.heading.length>130||v.card_text.length>1800||v.option_text.length>150||/[<>]/.test(v.heading+v.card_text+v.option_text))
+      throw new Error('Paket alanları doğrulanamadı');
+    if(detail&&!/^Superbox 5G Evinde$/i.test(v.heading))throw new Error('5G Evinde paket adı doğrulanamadı');
+    const rows=parseDynamicLifecellVariant(source,v,detail);
+    if(!rows.length)throw new Error('Fiyat kartı doğrulanamadı');
+    if(detail&&(rows.length!==1||!rows[0].speed_down_mbps||!rows[0].product_key.endsWith('|monthly')))
+      throw new Error('5G Evinde hız veya aylık fiyat doğrulanamadı');
+    for(const row of rows){
+      const old=unique.get(row.product_key);
+      if(old&&TRACK_FIELDS.some(([field])=>!comparable(old[field],row[field])))throw new Error('Lifecell paketinde çelişkili fiyat veya koşul');
+      unique.set(row.product_key,row);
     }
-
-    const customButtonCount=await page.$$eval('button.speed-button',els=>els.length).catch(()=>0);
-    let customOptionsExamined=0;
-    if(customButtonCount){
-      const readCard=async idx=>page.evaluate(idx=>{
-        const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
-        const btn=[...document.querySelectorAll('button.speed-button')][idx];
-        if(!btn)return null;
-        let card=btn.closest('.home-internet-card,[data-package-card],article');
-        if(!card){
-          card=btn;
-          for(let i=0;i<10&&card;i++,card=card.parentElement){
-            if(card===document.body||card===document.documentElement)return null;
-            const text=clean(card.innerText);
-            const oneControl=card.querySelectorAll?card.querySelectorAll('button.speed-button').length===1:false;
-            if(oneControl&&text.length>=40&&text.length<=1800&&/İncele/i.test(text))break;
-          }
-        }
-        const raw=clean(card?.innerText||'');
-        if(!raw||raw.length>1800)return null;
-        const heading=(raw.match(/^(.*?)\s+\d+(?:[.,]\d+)?\s*Mbps\s*İndirme Hızı/i)||[])[1]||'';
-        return {option_text:clean(btn.innerText),selected_value:clean(btn.innerText),heading:clean(heading),card_text:raw.slice(0,3500)};
-      },idx);
-
-      for(let idx=0;idx<customButtonCount;idx++){
-        const initial=await readCard(idx);if(initial)variants.push(initial);
-        await page.evaluate(idx=>{const b=[...document.querySelectorAll('button.speed-button')][idx];if(b)b.click()},idx);
-        await wait(180);
-        const options=await page.evaluate(()=>{
-          const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
-          const visible=el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>4&&r.height>4&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity||1)>0};
-          const els=[...document.querySelectorAll('.ant-dropdown-menu-item,[role="menuitem"],.ant-dropdown [class*="menu-item"]')].filter(visible);
-          const out=[];const seen=new Set();
-          for(const el of els){const t=clean(el.innerText||el.textContent);if(!/^\d+(?:[.,]\d+)?\s*(?:Mbps|Mbit|Mb|GB)\b/i.test(t)&&!/^(Sınırsız|Limitsiz)/i.test(t))continue;if(!seen.has(t)){seen.add(t);out.push(t)}}
-          return out;
-        });
-        await page.keyboard.press('Escape').catch(()=>{});
-        const initialText=clean(initial?.option_text||'');
-        const allOptions=[initialText,...options].filter((x,i,a)=>x&&a.indexOf(x)===i);
-        for(const optionText of allOptions){
-          if(initialText&&clean(optionText)===initialText)continue;
-          await page.evaluate(idx=>{const b=[...document.querySelectorAll('button.speed-button')][idx];if(b)b.click()},idx);
-          await wait(100);
-          const clicked=await page.evaluate(optionText=>{
-            const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
-            const visible=el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>4&&r.height>4&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity||1)>0};
-            const target=clean(optionText);
-            const els=[...document.querySelectorAll('.ant-dropdown-menu-item,[role="menuitem"],.ant-dropdown [class*="menu-item"]')].filter(visible);
-            const el=els.find(x=>clean(x.innerText||x.textContent)===target)||els.find(x=>clean(x.innerText||x.textContent).startsWith(target));
-            if(!el)return false;el.click();return true;
-          },optionText);
-          if(!clicked){await page.keyboard.press('Escape').catch(()=>{});continue}
-          customOptionsExamined++;
-          await wait(260);
-          const v=await readCard(idx);if(v)variants.push(v);
-        }
-      }
-    }
-
-    const products=[];
-    for(const v of variants)products.push(...parseDynamicLifecellVariant(source,v,isSuperbox));
-    const uniq=new Map();
-    for(const p of products){
-      const old=uniq.get(p.product_key);
-      if(old&&old.effective_monthly_try!==p.effective_monthly_try)throw new Error('Lifecell paketinde çelişkili fiyatlar alındı');
-      uniq.set(p.product_key,p);
-    }
-    const rows=[...uniq.values()];
-    return {
-      ok:true,http_status:httpStatus,response_ms:Date.now()-t0,products:rows,
-      meta:{
-        dynamic:true,navigation_attempts:attempt,
-        select_count:selectInfo.length,
-        speed_select_count:speedSelects.length,
-        combinations_examined:variants.length,
-        unique_products:rows.length,
-        custom_speed_button_count:customButtonCount,
-        custom_options_examined:customOptionsExamined,
-        speed_options:speedSelects.map(s=>s.options.map(o=>o.text).filter(Boolean)).slice(0,30),custom_candidate_count:customDiagnostic.candidates.length
-      }
-    };
-  }catch(e){
-    return {ok:false,http_status:e.httpStatus||httpStatus||null,response_ms:Date.now()-t0,products:[],meta:{dynamic:true},error:e?.message||String(e)};
-  }finally{if(page)await page.close().catch(()=>{})}
+  }
+  const products=[...unique.values()];
+  if(local&&!detail&&new Set(products.filter(p=>p.price_monthly_try).map(p=>p.name)).size<4)
+    throw new Error('Yerel sabit internet kataloğu eksik');
+  return products;
 }
 
+async function fetchLifecellPage(source,url){
+  const info=url===source.info_url;
+  const context={info,detail:!info&&source.slug===detailPage.slug};
+  let page,httpStatus,attempt,retryBrowser;
+  try{
+    ({page,httpStatus,attempt,retryBrowser}=await openLifecellCatalog({...source,url},context));
+    const evidence=await collectLifecellEvidence(page,context);
+    if(page.url()!==url)throw new Error('Lifecell sayfa adresi değişti');
+    return {evidence,http_status:httpStatus,attempt};
+  }catch(e){
+    return {http_status:e.httpStatus||httpStatus||null,attempt:e.attempt||attempt,error:e.message,transient:e.transient};
+  }finally{
+    await page?.close().catch(()=>{});
+    await retryBrowser?.close().catch(()=>{});
+  }
+}
+
+async function readLifecellPage(source,url){
+  // Waiting for a local worker must not block other providers' browser slots.
+  const result=await serialBrowserFetch(()=>fetchLifecellPage(source,url));
+  const info=url===source.info_url;
+  const page={url,role:info?'info':'pricing',attempt:result.attempt,http_status:result.http_status,ok:false,count:0};
+  let evidence=result.evidence;
+  if(result.transient){
+    evidence=await localChrome.request({...source,url});
+    if(evidence){page.transport='local-chrome';page.direct_error='NAVIGATION_FAILED'}
+  }
+  if(!evidence)return {page:{...page,error:result.error},products:[]};
+  try{
+    if(info&&evidence.accessible!==true)throw new Error('Tanıtım doğrulanamadı');
+    const products=info?[]:lifecellProducts(source,evidence,!!page.transport);
+    return {page:{...page,ok:true,count:products.length},products};
+  }catch(e){
+    return {page:{...page,error:e.message},products:[]};
+  }
+}
+
+async function fetchLifecellDynamic(source){
+  const start=Date.now();
+  // Only the catalogue supplies offers. A broken or unpriced introduction
+  // is independently visible to admins and cannot clear verified prices.
+  const {page,products}=await readLifecellPage(source,source.url);
+  const pages=[page];
+  if(source.info_url)pages.push((await readLifecellPage(source,source.info_url)).page);
+  return {ok:page.ok,http_status:page.http_status,response_ms:Date.now()-start,products,error:page.error,
+    meta:{dynamic:true,transport:page.transport||'browser',navigation_attempts:Math.max(...pages.map(p=>p.attempt||0)),
+      unique_products:products.length,pages}};
+}
 
 export async function closeHomeInternetBrowser(){
   if(lifecellBrowserPromise){const browser=await lifecellBrowserPromise;lifecellBrowserPromise=null;await browser.close()}
@@ -764,7 +679,7 @@ export async function fetchSource(source){
   try{
     let result;
     if(source.parser==='lifecell-dynamic'||source.parser==='lifecell-superbox-dynamic'){
-      result=await serialBrowserFetch(()=>fetchLifecellDynamic(source));
+      result=await fetchLifecellDynamic(source);
     }else if(source.parser==='alemnet-dynamic'||source.parser==='fixnet-dynamic'){
       result=await serialBrowserFetch(()=>fetchPublicPricingDynamic(source));
     }else if(source.transport==='browser'){
@@ -807,10 +722,21 @@ export async function fetchSource(source){
       }
       const parsed=parserFor(source,parserHtml);
       return {ok:true,http_status:res.status,response_ms:Date.now()-t0,products:parsed.products,meta:{...parsed.meta,social_links:socialLinks(html,source.url)}};
+      }).catch(async error=>{
+        const code=transientSourceError(error);
+        if(source.slug!==popularPage.slug||!code)throw error;
+        const evidence=await localChrome.request(source);
+        if(!evidence)throw error;
+        return {ok:true,http_status:null,response_ms:Date.now()-t0,products:parsePopularCards(source,evidence.cards),
+          meta:{transport:'local-chrome',direct_error:code}};
       });
     }
     result.meta={...result.meta,parser_version:PARSER_VERSION,source_revision:source.revision||1};
     result.products=(result.products||[]).filter(p=>validSourceProduct(source,p)).map(p=>({...p,product_url:new URL(p.product_url||source.url,source.url).href,company_ids:source.company_ids,market_segment:source.market_segment||p.market_segment||'residential'}));
+    if(result.ok&&result.meta.transport==='local-chrome'&&[detailPage.slug,popularPage.slug].includes(source.slug)&&
+      new Set(result.products.filter(p=>/^Superbox 5G Evinde$/i.test(p.name)).map(p=>p.speed_down_mbps)).size<4){
+      return {...result,ok:false,products:[],status:'parse_error',error:'Yerel Superbox hız listesi eksik'};
+    }
     if(result.ok&&!result.products.length&&!verifiedEmpty(source,result)){
       return {...result,ok:false,status:source.parser==='services'?'discovery':'parse_error',
         error:source.parser==='services'?'Site erişilebilir; paket bilgisi henüz doğrulanamadı':'Paket verisi ayrıştırılamadı; önceki doğrulanmış teklifler korunuyor'};
@@ -874,21 +800,54 @@ async function cleanupHomeInternetMigrationNoise(pool){
     )`);
   migrationCleanupDone=true;
 }
+const evindeTiers=rows=>rows.filter(p=>/^Superbox 5G Evinde$/i.test(p.name)).map(p=>
+  [p.speed_down_mbps,p.duration_months,p.bonus_months||0,p.price_monthly_try]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+
+// Compare independent observations from this run only. A missing source
+// stays failed. Never impute its prices from the other operator's page.
+function compareSuperbox(pair){
+  const [a,b]=pair.map(({fetched})=>fetched.ok?evindeTiers(fetched.products):[]);
+  const status=!a.length||!b.length?'unavailable':comparable(a,b)?'matched':'conflict';
+  for(const {fetched} of pair){
+    fetched.meta.cross_check=status;
+    if(status==='conflict')Object.assign(fetched,{ok:false,status:'parse_error',products:[],
+      error:'Superbox 5G Evinde hız, süre veya fiyat bilgileri iki kaynakta uyuşmuyor'});
+  }
+}
+
 export async function scanHomeInternet(pool,{sources=HOME_INTERNET_SOURCES,fetcher=fetchSource}={}){
   if(running)return {ok:false,skipped:true,reason:'home internet scan already running'};
   running=true;
   try{
     await cleanupHomeInternetMigrationNoise(pool);
     const results=[];
-    const pending=sources.filter(s=>!s.catalog_source&&!s.retired).sort((a,b)=>Number(a.parser.includes('dynamic'))-Number(b.parser.includes('dynamic')));
+    const pending=sources.filter(isMonitoredHomeSource).sort((a,b)=>Number(a.parser.includes('dynamic'))-Number(b.parser.includes('dynamic')));
+    const paired=[popularPage,detailPage].every(page=>pending.some(s=>s.slug===page.slug));
+    const pair=[];
     async function worker(){for(;;){
       const source=pending.shift();if(!source)return;
       let fetched=await fetcher(source);
       fetched.meta={...fetched.meta,parser_version:PARSER_VERSION,source_revision:source.revision||1};
       if(fetched.ok&&!fetched.products.length&&!verifiedEmpty(source,fetched))fetched={...fetched,ok:false,status:'parse_error',error:'Paket verisi boş; önceki teklifler korunuyor'};
+      if(paired&&[popularPage.slug,detailPage.slug].includes(source.slug)){
+        pair.push({source,fetched});
+        if(pair.length<2)continue;
+        compareSuperbox(pair);
+        for(const entry of pair)await record(entry.source,entry.fetched);
+      }else await record(source,fetched);
+    }}
+    async function record(source,fetched){
       const prev=await pool.query(`SELECT payload_json,source_meta_json FROM home_internet_scans WHERE source_slug=$1 AND status='ok' ORDER BY captured_at DESC,id DESC LIMIT 1`,[source.slug]);
       const previousProducts=prev.rows.length&&Array.isArray(prev.rows[0].payload_json)?prev.rows[0].payload_json:[];
       const sameParser=compatibleSnapshot(prev.rows[0],source);
+      if(fetched.ok&&sameParser&&fetched.meta.cross_check!=='matched'&&
+        [popularPage.slug,detailPage.slug].includes(source.slug)&&evindeTiers(previousProducts).length>evindeTiers(fetched.products).length){
+        fetched={...fetched,ok:false,status:'parse_error',error:'Eksilen Superbox hızları ikinci kaynaktan doğrulanamadı',products:[]};
+      }
+      if(fetched.ok&&sameParser&&fetched.meta.transport==='local-chrome'&&source.slug===fixedPage.slug&&
+        previousProducts.some(p=>!fetched.products.some(next=>next.product_key===p.product_key))){
+        fetched={...fetched,ok:false,status:'parse_error',error:'Yerel okumada önceki paketlerin tümü doğrulanamadı',products:[]};
+      }
       if(fetched.ok&&sameParser&&previousProducts.length>=6&&fetched.products.length<previousProducts.length/2){
         fetched={...fetched,ok:false,status:'parse_error',error:'Paket sayısı yarıdan fazla düştü; kaynak kontrolü gerekli',products:[]};
       }
@@ -905,7 +864,7 @@ export async function scanHomeInternet(pool,{sources=HOME_INTERNET_SOURCES,fetch
       const logMeta={...fetched.meta};
       if(logMeta.campaigns)logMeta.campaigns=logMeta.campaigns.map(({name,availability,expires_at})=>({name,availability,expires_at}));
       console.log('[home-internet]',source.slug,JSON.stringify({ok:fetched.ok,parsed:fetched.products.length,changes,response_ms:fetched.response_ms,error:fetched.error||null,meta:logMeta}));
-    }}
+    }
     const completed=await Promise.allSettled(Array.from({length:3},worker));
     const failure=completed.find(x=>x.status==='rejected');if(failure)throw failure.reason;
     const scanProducts=results.flatMap(x=>x.products||[]);
@@ -984,7 +943,9 @@ export function marketPayload(scans,changes,lastGood=[],{days=30,now=new Date()}
       continue;
     }
     if(source.catalog_source)continue;
-    const row=bySlug.get(source.slug);
+    // A check on an old filtered Lifecell URL cannot certify a replacement page.
+    const latest=bySlug.get(source.slug);
+    const row=source.parser.startsWith('lifecell-')&&!compatibleSnapshot(latest,source)?null:latest;
     const usable=row?.status==='ok'&&compatibleSnapshot(row,source);
     const fallback=good.get(source.slug);
     const snapshot=usable?row:compatibleSnapshot(fallback,source)?fallback:null;
@@ -1012,7 +973,8 @@ export function marketPayload(scans,changes,lastGood=[],{days=30,now=new Date()}
   const companies=companyCoverage(sources,products);
   const priced=products.filter(x=>!x.stale&&x.market_segment!=='business'&&x.effective_monthly_try>0);
   const speedBased=priced.filter(x=>x.speed_down_mbps>0);
-  const providerCount=new Set(sources.map(x=>x.provider)).size;
+  const activeSources=sources.filter(isMonitoredHomeSource);
+  const providerCount=new Set(activeSources.map(x=>x.provider)).size;
   const technologies=[...new Set(products.map(x=>x.technology).filter(Boolean))];
   const bestValue=[...speedBased].sort((a,b)=>(b.mbps_per_100tl||0)-(a.mbps_per_100tl||0))[0]||null;
   const fastest=[...speedBased].sort((a,b)=>(b.speed_down_mbps||0)-(a.speed_down_mbps||0))[0]||null;
@@ -1038,7 +1000,7 @@ export function marketPayload(scans,changes,lastGood=[],{days=30,now=new Date()}
     scope:ISP_SCOPE,companies,social:socialDirectory(sources),campaigns,
     metrics:{
       listed_companies:companies.length,tracked_companies:companies.filter(c=>['tracked','partial'].includes(c.status)).length,
-      providers:providerCount,sources:sources.length,products:products.length,priced_products:priced.length,
+      providers:providerCount,sources:activeSources.length,products:products.length,priced_products:priced.length,
       fixed_products:fixedProducts.length,fwa_products:fwaProducts.length,turkcell_home_products:fixedProducts.filter(x=>x.provider==='Turkcell Ev İnterneti').length,superbox_products:fwaProducts.filter(x=>x.brand==='Superbox').length,redbox_products:fwaProducts.filter(x=>x.brand==='Red Box').length,
       technologies:technologies.length,changes_7d:changes.filter(x=>+new Date(x.detected_at)>=+new Date(bounds.window_end)-7*86400000&&+new Date(x.detected_at)<+new Date(bounds.window_end)).length,
       changes_window:changes.length,

@@ -1,9 +1,12 @@
 import { ENGINE_VERSION } from './comparable-engine.js';
 import {loadCompetitiveChanges} from './competitive-changes.js';
+import {HOME_INTERNET_SOURCES,isMonitoredHomeSource} from './home-internet.js';
 
 // One frozen rolling 30-day window; never add totals from overlapping daily/weekly PDFs.
 export async function collectMonthlyData(pool,start,end){
   const range=[new Date(start).toISOString(),new Date(end).toISOString()];
+  // Limit coverage to independent checks, keeping all historical change events.
+  const monitoredSlugs=HOME_INTERNET_SOURCES.filter(isMonitoredHomeSource).map(s=>s.slug);
   const [mobile,home,baseline,proof,trend,coverage]=await Promise.all([
     loadCompetitiveChanges(pool,{start:range[0],end:range[1]}),
     pool.query('SELECT * FROM home_internet_changes WHERE detected_at >= $1 AND detected_at < $2 ORDER BY detected_at DESC,id DESC',range),
@@ -24,7 +27,8 @@ export async function collectMonthlyData(pool,start,end){
       UNION ALL SELECT 'Ev İnterneti / FWA',source_slug,min(captured_at),
       count(*) FILTER (WHERE captured_at >= $1 AND captured_at < $2)::int,
       count(*) FILTER (WHERE captured_at >= $1 AND captured_at < $2 AND status='ok')::int
-      FROM home_internet_scans GROUP BY source_slug ORDER BY 1,2`,range)
+      FROM home_internet_scans WHERE source_slug=ANY($3::text[])
+      GROUP BY source_slug ORDER BY 1,2`,[...range,monitoredSlugs])
   ]);
   // Spread the first image selections across sources, then fill remaining slots.
   const visual=proof.rows.filter(x=>x.has_focus||x.has_screenshot),chosen=[],seen=new Set();

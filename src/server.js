@@ -20,6 +20,7 @@ import { sendPersonalReportEmail } from './manual-report-email.js';
 import {deliverGsmChangeNotification,deliverPendingGsmChangeNotifications,getGsmEmailFailureDiagnostics,queueGsmChangeNotification,queueUnnotifiedGsmChanges,recoverEmptyAttachmentNotifications} from './gsm-change-email.js';
 import { getHomeInternetMarket, loadHomeInternetChanges, scanHomeInternet, HOME_INTERNET_SOURCES } from './home-internet.js';
 import {sendHomeInternetMarket} from './home-internet-http.js';
+import {localChrome} from './local-chrome-broker.js';
 import {getProviderStatus} from './ad-provider-worker.js';
 import { registerAuth, bootstrapInitialUsers } from './auth.js';
 import { registerEvidenceRoutes } from './evidence-archive.js';
@@ -41,6 +42,7 @@ app.get('/api/health', async (req,res)=>{
 });
 
 registerReportMediaRoutes(app,pool);
+localChrome.register(app);
 registerAuth(app,pool,path.join(__dirname,'..','public'));
 registerSocialWatchRoutes(app,pool,HOME_INTERNET_SOURCES);
 registerAdVisualRoutes(app,pool,HOME_INTERNET_SOURCES,{cloudStatus:()=>getCloudStatus(pool,{sources:HOME_INTERNET_SOURCES})});

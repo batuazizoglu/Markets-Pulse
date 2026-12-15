@@ -348,6 +348,7 @@ export const ISP_SOCIALS = {
     "research_note": "İlmet Elektronik ile ortak sayfa; kimlik resmî sitelerin bağlantı ve iletişim bilgileriyle doğrulandı. İnternet ve diğer ürün reklamları görsel içeriklerine göre sınıflandırılır."
   }
 };
+const UNAVAILABLE_PAGE_NOTE = 'Sayfaya erişilemediği için otomatik taramadan çıkarıldı. Geçmiş kayıtlar korundu.';
 export const EXTRA_HOME_SOURCES = [
   {slug:'extend-vdsl',provider:'Extend',name:'Extend • VDSL',url:'https://www.extendbroadband.com/urunler-vdsl.php',parser:'extend-pricing',technology:'VDSL',company_ids:['arinet'],ownership_group:'Arınet Security & Internet Consultancy Ltd.'},
   {slug:'extend-gamepack',provider:'Extend',name:'Extend • Game Pack',url:'https://www.extendbroadband.com/urunler-gamepack.php',parser:'extend-pricing',technology:'WDSL',product_prefix:'Game Pack',company_ids:['arinet'],ownership_group:'Arınet Security & Internet Consultancy Ltd.'},
@@ -452,6 +453,8 @@ export const EXTRA_HOME_SOURCES = [
   },
   {
     "slug": "primenet-home",
+    "retired": true,
+    "coverage_note": UNAVAILABLE_PAGE_NOTE,
     "provider": "Primenet",
     "name": "Primenet • WDSL / ADSL",
     "url": "https://www.primenet.com.tr/bireysel-internet-cozumleri",
@@ -466,6 +469,8 @@ export const EXTRA_HOME_SOURCES = [
   },
   {
     "slug": "primenet-business",
+    "retired": true,
+    "coverage_note": UNAVAILABLE_PAGE_NOTE,
     "provider": "Primenet",
     "name": "Primenet • Kurumsal",
     "url": "https://www.primenet.com.tr/kurumsal-internet-cozumleri",
@@ -566,6 +571,8 @@ export const EXTRA_HOME_SOURCES = [
   },
   {
     "slug": "goldsurf-home",
+    "retired": true,
+    "coverage_note": UNAVAILABLE_PAGE_NOTE,
     "provider": "Gold Surf",
     "name": "Gold Surf • WDSL / ADSL",
     "url": "https://www.gold-surf.com/",
@@ -703,6 +710,8 @@ export const EXTRA_HOME_SOURCES = [
   },
   {
     "slug": "airmax-home",
+    "retired": true,
+    "coverage_note": UNAVAILABLE_PAGE_NOTE,
     "provider": "Airmax",
     "name": "Airmax • Sabit Genişbant",
     "url": "https://www.airmaxcyprus.com/",
@@ -728,6 +737,8 @@ export const EXTRA_HOME_SOURCES = [
   },
   {
     "slug": "cyprus-sky-home",
+    "retired": true,
+    "coverage_note": UNAVAILABLE_PAGE_NOTE,
     "provider": "Cyprus Sky",
     "name": "Cyprus Sky • Sabit Genişbant",
     "url": "https://www.cyprusskynet.com/",
@@ -756,6 +767,8 @@ export const EXTRA_HOME_SOURCES = [
   },
   {
     "slug": "longnet-home",
+    "retired": true,
+    "coverage_note": UNAVAILABLE_PAGE_NOTE,
     "provider": "Longnet",
     "name": "Longnet • Sabit Genişbant",
     "url": "https://longnetcyprus.com/",
@@ -810,7 +823,7 @@ export function companyCoverage(sources, products) {
     const monitored=matched.filter(s=>!s.retired);
     const rows=products.filter(p=>(p.company_ids||[]).includes(c.id));
     const current=rows.filter(p=>!p.stale);
-    const status=!c.website?'website_unverified':!matched.length?'source_needed':
+    const status=!c.website?'website_unverified':!matched.length?'source_needed':!monitored.length?'archived':
       monitored.some(s=>['ok','shared'].includes(s.status)&&(s.parsed_count>0||s.shared_count>0))?(monitored.every(s=>['ok','shared'].includes(s.status))?'tracked':'partial'):
       rows.length?'stale':matched.some(s=>s.status==='discovery')?'discovery':
       matched.every(s=>s.status==='pending')?'pending':'unavailable';

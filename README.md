@@ -54,6 +54,9 @@ Score history is tagged `2.4.1-live`. Included benefits such as “Sınırsız e
 Fixed broadband is monitored separately from mobile. The module tracks providers, technology, speed, contract duration, installation cost, effective monthly price, total cost of ownership and Mbps/100 TL.
 
 ### Superbox / Red Box
+
+[Optional local Chrome fallback for Lifecell and KKTCELL](docs/local-chrome.md) covers temporary connection failures. The helper is disabled by default.
+
 FWA products are treated as their own competitive market. Superbox and Red Box are therefore not mixed with conventional fixed broadband or mobile tariffs.
 
 ### Reports
