@@ -46,7 +46,7 @@ export function providerCoverageReasons(run,tally){
   if(tally.missing||tally.errors)reasons.push('media_missing');
   if(['creating','running','importing'].includes(run.count_state))reasons.push('source_count_pending');
   if(run.count_state==='start_unknown')reasons.push('source_count_start_unknown');
-  if(run.count_state==='error')reasons.push('source_count_failed');
+  if(run.count_state==='error')reasons.push(run.count_last_error==='PROVIDER_COUNT_DECREASED'?'recheck_count_decreased':'source_count_failed');
   if(run.expected_ads==null)reasons.push('expected_count_missing');
   else if(Number(run.expected_ads)!==Number(tally.ads))reasons.push('count_mismatch');
   if(!run.coverage_complete&&!reasons.length)reasons.push('supplier_confirmation_missing');
@@ -64,10 +64,12 @@ async function finish(db,run,now) {
     return {...tally,status:'downloading',job_id:run.job_id};
   }
   const zeroVerified=!run.no_items_reported||(run.count_state==='complete'&&run.expected_ads===0);
-  const complete=zeroVerified && run.coverage_complete && !run.coverage_denied && run.source_exhausted && !run.limit_reached && !run.rows_rejected && !tally.missing && !tally.errors && run.expected_ads!=null && run.expected_ads===tally.ads;
+  const recheckVerified=run.source_json.recheck_min_ads==null || run.count_state==='complete';
+  const complete=zeroVerified && recheckVerified && run.coverage_complete && !run.coverage_denied && run.source_exhausted && !run.limit_reached && !run.rows_rejected && !tally.missing && !tally.errors && run.expected_ads!=null && run.expected_ads===tally.ads;
   const state=complete ? 'complete' : 'partial';
   const jobStatus=complete ? (tally.ads===0 ? 'no_ads' : 'ok') : 'partial';
-  const note=run.no_items_reported&&!complete
+  const note=run.count_last_error==='PROVIDER_COUNT_DECREASED'
+    ?'Ek kontrolde toplam reklam sayısı düştü. Kapsam doğrulanamadı.':run.no_items_reported&&!complete
     ?(run.expected_ads>0?'Sağlayıcı reklam bildirdi ancak ayrıntılar alınamadı.':'Sağlayıcı boş veya erişilemeyen sonuç bildirdi. Reklam sayısı doğrulanamadı.')
     :`Sağlayıcıdan ${tally.ads} reklamda ${tally.assets} görsel kaydı bulundu; ${tally.captured} görsel arşivlendi, ${tally.missing+tally.errors} eksik/hatalı. `+
     (complete ? 'Sağlayıcının bildirdiği sonuçlar tamamlandı.' : 'Kaynak kapsamının tamamı doğrulanmadı; sonuçlar kısmi olarak gösteriliyor.');
@@ -126,18 +128,24 @@ async function verifyMissingTotal(run,{atomic,api,env,now,timezone}){
     catch(error){return retry(error);}
     if(!Number.isSafeInteger(total)||total<0||total>2147483647)return fail('PROVIDER_COUNT_UNCONFIRMED');
     const tally=await atomic(db=>counts(db,run.job_id));
-    const consistent=(run.expected_ads==null||run.expected_ads===total)&&total===tally.ads;
+    // An alternate sort must not turn a 5/10 gap into a successful 5/5.
+    // The earlier total is a floor for this recheck only, never evidence
+    // that the new dataset is complete. Tomorrow starts independently.
+    const decreased=total<(run.source_json.recheck_min_ads??0);
+    const consistent=!decreased&&(run.expected_ads==null||run.expected_ads===total)&&total===tally.ads;
+    const countError=consistent?null:decreased?'PROVIDER_COUNT_DECREASED':'PROVIDER_COUNT_MISMATCH';
     await atomic(db=>db.query(`UPDATE ad_provider_runs SET expected_ads=COALESCE(expected_ads,$2),
       coverage_complete=$3,coverage_denied=coverage_denied OR NOT $3,count_state=$4,count_last_error=$5,
       last_error=$5,updated_at=$6,next_poll_at=$6 WHERE job_id=$1`,
-    [run.job_id,total,consistent,consistent?'complete':'error',consistent?null:'PROVIDER_COUNT_MISMATCH',now]));
+    [run.job_id,total,consistent,consistent?'complete':'error',countError,now]));
     Object.assign(run,{expected_ads:run.expected_ads??total,coverage_complete:consistent,coverage_denied:run.coverage_denied||!consistent,
-      count_state:consistent?'complete':'error',count_last_error:consistent?null:'PROVIDER_COUNT_MISMATCH'});
+      count_state:consistent?'complete':'error',count_last_error:countError});
     return waiting();
   }
   const budgetDay=run.budget_day||dayAt(new Date(run.created_at),timezone);
+  const summarySufficient=run.coverage_complete&&run.expected_ads!=null&&run.source_json.recheck_min_ads==null;
   if(!allowance||run.coverage_denied||run.limit_reached||!run.source_exhausted||run.rows_rejected||
-    run.item_count==null||(run.coverage_complete&&run.expected_ads!=null)||dayAt(now,timezone)!==budgetDay||now-new Date(run.created_at)>2*3600000)return null;
+    run.item_count==null||summarySufficient||dayAt(now,timezone)!==budgetDay||now-new Date(run.created_at)>2*3600000)return null;
   const reserved=await atomic(async db=>{
     // The detail and count calls share one reservation. Persist the count POST fence
     // before networking, and retain the accepted run ID for every later read.

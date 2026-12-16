@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {getAdReport} from './ad-visual.js';
 import {prepareAdReportImages} from './ad-report-images.js';
 import {adVisualReportHtml} from './ad-visual-report.js';
+import {dailyAdCoverage} from './daily-brief.js';
 
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const imageUrl=sha256=>'https://www.marketspulse.cloud/report-media/'+sha256+'.jpg';
@@ -34,10 +35,11 @@ export async function buildAdReportSection(pool,type,start,end){
   const emailData={...prepared.data,rows:emailRows,image_summary:{...prepared.data.image_summary,
     prepared:prepared.data.image_summary.prepared-withheld,unavailable:prepared.data.image_summary.unavailable+withheld,
     total_bytes:[...published].reduce((total,id)=>total+byHash.get(id).content.length,0)}};
+  const dailyCoverage=type==='daily'?dailyAdCoverage(data,new Date(start).getTime(),new Date(end).getTime()):null;
   return {
     ...(type==='daily'?{ad_report_data:emailData}:{}),
-    ad_analysis_html:adVisualReportHtml(emailData,{mode:'email',imageSrc:image=>published.has(image.sha256)?imageUrl(image.sha256):null}),
-    ad_analysis_html_pdf:adVisualReportHtml(prepared.data,{mode:'pdf',imageSrc:image=>byHash.has(image.sha256)?'data:image/jpeg;base64,'+byHash.get(image.sha256).content.toString('base64'):null}),
+    ad_analysis_html:adVisualReportHtml(emailData,{mode:'email',dailyCoverage,imageSrc:image=>published.has(image.sha256)?imageUrl(image.sha256):null}),
+    ad_analysis_html_pdf:adVisualReportHtml(prepared.data,{mode:'pdf',dailyCoverage,imageSrc:image=>byHash.has(image.sha256)?'data:image/jpeg;base64,'+byHash.get(image.sha256).content.toString('base64'):null}),
     ad_report_image_summary:emailData.image_summary
   };
 }

@@ -11,7 +11,55 @@ import {SCHEMA_SQL} from '../src/schema.js';
 import {buildAdReportSection,registerReportMediaRoutes} from '../src/report-ad-media.js';
 import {REPORT_NAMES,REPORT_TZ} from '../src/report-data.js';
 import {monthlyOverviewHtml} from '../src/monthly-report-content.js';
-import {dailyBriefEmailHtml} from '../src/daily-brief-email.js';
+import {dailyBriefEmailHtml,dailyBriefPlainText} from '../src/daily-brief-email.js';
+import {dailyAdCoverage} from '../src/daily-brief.js';
+import {verifiedCloudSources} from '../src/ad-cloud.js';
+import {adVisualReportHtml} from '../src/ad-visual-report.js';
+
+test('daily email and PDF count only monitored verified ad pages and show the same partial check',async()=>{
+  const db=new PGlite();await db.exec(SCHEMA_SQL);
+  const start='2026-12-15T06:00:00Z',end='2026-12-16T06:00:00Z',at='2026-12-16T04:05:00Z';
+  try{
+    for(const {brand,page_id} of verifiedCloudSources([])){
+      const partial=['Telsim','Xrealnet'].includes(brand);
+      const job=await db.query(`INSERT INTO ad_cloud_jobs(batch_key,brand,source_json,status,created_at,finished_at,note)
+        VALUES('daily-test',$1,$2,$3,$4,$4,'private-error') RETURNING id`,[brand,{page_id},partial?'partial':'no_ads',at]);
+      await db.query(`INSERT INTO ad_provider_runs(job_id,state,coverage_complete,expected_ads,max_run_usd,created_at,finished_at)
+        VALUES($1,$2,$3,$4,0.1,$5,$5)`,[job.rows[0].id,partial?'partial':'complete',!partial,partial?10:0,at]);
+    }
+    const data=await buildAdReportSection(db,'daily',start,end);
+    const ok={status:'ok',checked_at:at};
+    const ctx={...data,period_start:start,period_end:end,sources:[ok],daily_home:{fixed:{sources:[ok]},fwa:{sources:[ok]}}};
+    const expected='Reklam Radarı (8/9) · 1 kaynakta kontrol kısmi kaldı (Telsim). Reklam yok sonucuna varılamaz.';
+    const email=new JSDOM(dailyBriefEmailHtml(ctx)),pdf=new JSDOM(data.ad_analysis_html_pdf);
+    try{
+      for(const body of [email.window.document.body.textContent,dailyBriefPlainText(ctx),pdf.window.document.body.textContent]){
+        assert.equal(body.split(expected).length,2);
+        assert.doesNotMatch(body,/Xrealnet|private-error|Kapsam kısmi|Turkcell Ev İnterneti/);
+      }
+    }finally{email.window.close();pdf.window.close()}
+    await db.query("INSERT INTO ad_scan_source_policy(page_id,brand,scan_enabled) VALUES('164143610515','Telsim',false)");
+    const recovered=await buildAdReportSection(db,'daily',start,end);
+    assert.equal(recovered.ad_report_data.coverage.length,8);
+    assert.doesNotMatch(recovered.ad_analysis_html_pdf,/Reklam Radarı|Kapsam kısmi|İnceleme güncel değil/);
+  }finally{await db.close()}
+});
+
+test('daily ad coverage keeps unknown totals and stale, missing or failed pages distinct from partial results',()=>{
+  const end=Date.parse('2026-12-16T06:00:00Z'),start=end-86400000;
+  const unknown=dailyAdCoverage({status:'partial'},start,end);
+  assert.match(unknown.message,/kapsam doğrulanamadı/);
+  assert.doesNotMatch(unknown.message,/0\/1/);
+  const data={status:'partial',visibility:{max_observation_age_hours:2},coverage:[
+    {brand:'Telsim',status:'ok',checked_at:'2026-12-16T03:00:00Z'},
+    {brand:'KKTCELL',status:'partial',checked_at:null},
+    {brand:'<script>unsafe()</script>',status:'error',checked_at:'2026-12-16T05:10:00Z'}
+  ]};
+  const dailyCoverage=dailyAdCoverage(data,start,end);
+  assert.match(dailyCoverage.message,/0\/3.*3 kaynakta kontrol tamamlanamadı.*Telsim, KKTCELL/);
+  const pdf=adVisualReportHtml(data,{mode:'pdf',dailyCoverage});
+  assert.doesNotMatch(pdf,/<script>/);assert.match(pdf,/&lt;script&gt;/);
+});
 
 test('email and PDF use the same prepared creative; public route exposes only report derivatives',async()=>{
   const db=new PGlite();await db.exec(SCHEMA_SQL);let server;

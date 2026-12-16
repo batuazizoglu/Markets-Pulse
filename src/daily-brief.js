@@ -211,41 +211,55 @@ function coverageFor(ctx,start,end){
     return active.filter(x=>!x.catalog_source||!canonical.has(x.catalog_source));
   };
   const groups=[['gsm',list(ctx.sources).filter(x=>x.enabled!==false)],['fixed',homeSources(ctx.daily_home?.fixed?.sources)],['fwa',homeSources(ctx.daily_home?.fwa?.sources)]];
-  const ad=ctx.ad_report_data||{};
-  groups.push(['ads',list(ad.coverage).length?ad.coverage:[{status:ad.status,checked_at:ad.checked_at,last_error:ad.last_error}]]);
-  const domains=groups.map(([domain,rows])=>{
-    let checked=0,failed=0;
-    const stamps=[],missing=[];
-    for(const row of rows){
-      const status=domain==='gsm'?row.last_status||row.status:row.status||row.last_status;
-      const at=row.last_checked_at||row.checked_at||row.captured_at;
-      const recent=fresh(at,start,end);
-      if(recent&&['ok','success','no_ads'].includes(status)&&!row.last_error&&!row.error&&!row.stale)checked++;
-      else {
-        failed++;
-        // Use catalogue labels only. Provider diagnostics and request URLs
-        // do not belong in the email distributed to report subscribers.
-        const title=clean(domain==='ads'?row.brand:row.name||row.provider,64);
-        if(title)missing.push(title);
-      }
-      if(recent)stamps.push(at);
-    }
-    let state=!rows.length?'unknown':failed?'partial':'complete';
-    const adPartial=domain==='ads'&&(ad.last_error||!['ok','no_ads'].includes(ad.status));
-    if(adPartial)state='partial';
-    const label=labelFor(domain);
-    const names=missing.slice(0,9).join(', ')+(missing.length>9?' ve '+(missing.length-9)+' diğer kaynak':'');
-    const knownTotal=domain!=='ads'||list(ad.coverage).length>0;
-    let message;
-    if(state==='complete')message=`${label} için dönem içinde ${checked} kaynak kontrol edildi.`;
-    else if(failed&&knownTotal)message=`${label} (${checked}/${rows.length}) · ${failed} kaynakta kontrol tamamlanamadı${names?' ('+names+')':''}.`;
-    else message=`${label} için güncel kapsam doğrulanamadı.`;
-    if(state!=='complete'&&domain==='ads')message+=' Reklam yok sonucuna varılamaz.';
-    return {domain,label,state,checked,total:rows.length,failed,checked_at:latest(stamps),message};
-  });
+  const domains=groups.map(([domain,rows])=>domainCoverage(domain,rows,start,end));
+  domains.push(dailyAdCoverage(ctx.ad_report_data||{},start,end));
   const total=domains.reduce((n,x)=>n+x.total,0),checked=domains.reduce((n,x)=>n+x.checked,0),failed=domains.reduce((n,x)=>n+x.failed,0);
   const state=domains.every(x=>x.state==='complete')?'complete':checked?'partial':'unknown';
   return {state,total,checked,failed,domains,message:state==='complete'?'İzlenen kaynakların güncel kontrolleri tamamlandı.':'Bulgular yalnızca doğrulanan kaynakları kapsıyor. Eksik kontrollerde değişiklik olmadığı sonucuna varılamaz.'};
+}
+
+// getAdReport supplies the policy-filtered, page-deduplicated source list.
+// Both daily formats must assess that same snapshot at the report cutoff.
+export function dailyAdCoverage(ad,start,end){
+  const rows=list(ad.coverage),hours=numeric(ad.visibility?.max_observation_age_hours);
+  const cutoff=hours>0?Math.max(start,end-hours*HOUR):start;
+  const sourceRows=rows.length?rows:[{status:ad.status,checked_at:ad.checked_at,last_error:ad.last_error}];
+  return domainCoverage('ads',sourceRows,cutoff,end,ad);
+}
+
+function domainCoverage(domain,rows,start,end,ad){
+  let checked=0,failed=0,partial=0;
+  const stamps=[],missing=[];
+  for(const row of rows){
+    const status=domain==='gsm'?row.last_status||row.status:row.status||row.last_status;
+    const at=row.last_checked_at||row.checked_at||row.captured_at;
+    const recent=fresh(at,start,end);
+    const current=recent&&!row.last_error&&!row.error&&!row.stale;
+    if(current&&['ok','success','no_ads'].includes(status))checked++;
+    else {
+      failed++;
+      if(current&&status==='partial')partial++;
+      // Use catalogue labels only. Provider diagnostics and request URLs
+      // do not belong in the email distributed to report subscribers.
+      const title=clean(domain==='ads'?row.brand:row.name||row.provider,64);
+      if(title)missing.push(title);
+    }
+    if(recent)stamps.push(at);
+  }
+  let state=!rows.length?'unknown':failed?'partial':'complete';
+  const adPartial=domain==='ads'&&(ad.last_error||!['ok','no_ads'].includes(ad.status));
+  if(adPartial)state='partial';
+  const label=labelFor(domain);
+  const names=missing.slice(0,9).join(', ')+(missing.length>9?' ve '+(missing.length-9)+' diğer kaynak':'');
+  const knownTotal=domain!=='ads'||list(ad.coverage).length>0;
+  let message;
+  if(state==='complete')message=`${label} için dönem içinde ${checked} kaynak kontrol edildi.`;
+  else if(failed&&knownTotal){
+    const result=domain==='ads'&&partial===failed?'kısmi kaldı':'tamamlanamadı';
+    message=`${label} (${checked}/${rows.length}) · ${failed} kaynakta kontrol ${result}${names?' ('+names+')':''}.`;
+  }else message=`${label} için güncel kapsam doğrulanamadı.`;
+  if(state!=='complete'&&domain==='ads')message+=' Reklam yok sonucuna varılamaz.';
+  return {domain,label,state,checked,total:rows.length,failed,checked_at:latest(stamps),message};
 }
 
 function catalogFor(ctx){

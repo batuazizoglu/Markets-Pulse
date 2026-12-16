@@ -73,12 +73,27 @@ That message alone cannot establish that the advertiser has zero active ads.
   integer zero tied to that same URL. A clean empty dataset can use the same
   verification. Unscoped zeros, different pages, estimates, mixed error rows
   and failed count calls cannot close these checks.
-- A positive count with missing details remains partial. Queue one extra
+- A positive count with an empty/private detail response remains partial. Queue one extra
   detail job for that page after at least 15 minutes. Apply the same cooldown
   to a finished, exhausted daily run with a generic source error. Each such
   job requires a new reservation within the existing daily limit. Give normal
   daily jobs priority and skip yesterday's unstarted retries. Preserve the
   original run, the current day budget ceiling and ambiguous start fences.
+- For Telsim (Meta page `164143610515`), also allow that single recheck when
+  the daily detail dataset contains fewer distinct active ad IDs than the
+  independent count. Require an exhausted, uncapped dataset with no rejected
+  rows and all media captured. Five IDs across sixteen creatives still count
+  as five ads. Other pages keep their existing retry rules.
+- Use the active CY page link with `is_targeted_country=false` and descending
+  `total_impressions` for both calls on the recheck. Keep this query on the
+  job for restart recovery. Compare the new dataset alone with a fresh count
+  even if the dataset includes a summary. A lower total than the original
+  leaves the recheck partial and cannot retire missing ads. The next daily
+  scan starts independently. Never combine IDs from different runs.
+- Daily email and PDF warnings use the same monitored pages and report cutoff.
+  Show completed pages, total pages and affected brands. A partial Telsim
+  check with eight complete pages is 8/9. Xrealnet contributes neither a
+  required page nor an alert.
 - Only retry missing media. HTTP 429 and temporary CDN errors (500, 502,
   503 or 504) allow up to five total attempts, spaced by at least 1, 2, 4
   and 8 minutes. Honor longer Retry-After delays on 429 and 503. A 429 pauses

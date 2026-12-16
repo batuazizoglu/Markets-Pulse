@@ -5,7 +5,15 @@ export function adLibraryUrl(source,{allowKeyword=true}={}){
   const searchName=String(source?.ad_library_search_name||source?.brand||'').trim();
   if(!verified&&(!allowKeyword||!searchName))return null;
   const query=new URLSearchParams({active_status:'active',ad_type:'all',country:'CY',media_type:'all'});
-  if(verified){query.set('search_type','page');query.set('view_all_page_id',pageId)}
+  if(verified){
+    query.set('search_type','page');
+    if(source.ad_library_sort==='total_impressions'){
+      query.set('is_targeted_country','false');
+      query.set('sort_data[direction]','desc');
+      query.set('sort_data[mode]','total_impressions');
+    }
+    query.set('view_all_page_id',pageId);
+  }
   else {query.set('search_type','keyword_unordered');query.set('q',searchName)}
   return 'https://www.facebook.com/ads/library/?'+query;
 }

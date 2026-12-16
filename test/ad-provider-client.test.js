@@ -78,6 +78,27 @@ test('one async run requests every active CY creative with a hard budget and bea
   assert.deepEqual(result,run);assert.equal(calls,1);
 });
 
+test('Telsim detail recovery and its count share one active, descending-impressions CY page query',async()=>{
+  const normal={brand:'Telsim',page_id:'164143610515'};
+  const retry={...normal,ad_library_sort:'total_impressions',recheck_min_ads:10};
+  const inputs=[];
+  const fetcher=async(url,options)=>{inputs.push(JSON.parse(options.body));return json({data:run})};
+  await startProviderRun(retry,{env,fetcher});
+  await startProviderCountRun(retry,{env,fetcher,maxUsd:0.02});
+  assert.deepEqual(inputs.map(i=>i.onlyTotal),[false,true]);
+  assert.deepEqual(inputs[0].startUrls,inputs[1].startUrls);
+  const url=inputs[0].startUrls[0].url;
+  assert.deepEqual(Object.fromEntries(new URL(url).searchParams),{
+    active_status:'active',ad_type:'all',country:'CY',is_targeted_country:'false',media_type:'all',
+    search_type:'page','sort_data[direction]':'desc','sort_data[mode]':'total_impressions',view_all_page_id:normal.page_id
+  });
+  const count=inputUrl=>readProviderSourceCount(retry,{...run,status:'SUCCEEDED'},{env,maxUsd:0.02,
+    fetcher:async()=>json([{inputUrl,totalCount:10}],200,{'x-apify-pagination-total':'1','x-apify-pagination-count':'1','x-apify-pagination-offset':'0'})});
+  assert.equal(await count(decodeURIComponent(url)),10);
+  for(const other of [adLibraryUrl(normal),url.replace('country=CY','country=ALL'),url.replace('desc','asc'),url.replace(normal.page_id,'999999')])
+    assert.equal(await count(other),null);
+});
+
 test('count-only starts return a durable run immediately, within the reserved cap and without waiting for completion',async()=>{
   let starts=0;
   const result=await startProviderCountRun(source,{env,maxUsd:0.02,fetcher:async(target,options)=>{

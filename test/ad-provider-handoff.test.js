@@ -157,6 +157,43 @@ test('a finished daily source error gets one scoped recheck without changing the
   }finally{await db.close();}
 });
 
+test('an incomplete detail recovery excludes other pages, conflicting counts and incomplete evidence',async()=>{
+  const db=await fixture();
+  try{
+    const now=new Date('2026-12-16T05:10:00Z');
+    const jobs=await db.query(`UPDATE ad_cloud_jobs SET batch_key='daily-2026-12-16',status='partial'
+      WHERE brand IN ('Telsim','KKTCELL') RETURNING id,brand,source_json`);
+    for(const job of jobs.rows){
+      await db.query(`INSERT INTO ad_provider_runs(job_id,state,count_last_error,last_error,max_run_usd,finished_at,run_id,source_exhausted,expected_ads)
+        VALUES($1,'partial','PROVIDER_COUNT_MISMATCH','PROVIDER_COUNT_MISMATCH',0.10,$2,'testRun',TRUE,2)`,[job.id,now]);
+      await db.query(`INSERT INTO ad_provider_assets(job_id,asset_key,page_id,ad_id,variant_id,payload,media_kind,status)
+        VALUES($1,'asset',$2,'100000','image1',$3,'image','captured')`,[job.id,job.source_json.page_id,{ad_status:'active'}]);
+    }
+    const job=jobs.rows.find(j=>j.brand==='Telsim');
+    const check=async()=>{
+      await queueProviderHandoff(db,HOME_INTERNET_SOURCES,'handoff-test',{env,now});
+      return (await db.query("SELECT brand FROM ad_cloud_jobs WHERE batch_key LIKE 'provider-source-recheck-%'")).rows;
+    };
+    for(const [total,limited,rejected,error] of [[0,false,0],[1,false,0],[2,true,0],[2,false,1],[2,false,0,'PROVIDER_COUNT_UNCONFIRMED']]){
+      await db.query('UPDATE ad_provider_runs SET expected_ads=$2,limit_reached=$3,rows_rejected=$4,count_last_error=$5 WHERE job_id=$1',
+        [job.id,total,limited,rejected,error||'PROVIDER_COUNT_MISMATCH']);
+      assert.deepEqual(await check(),[]);
+    }
+    await db.query("UPDATE ad_provider_runs SET count_last_error='PROVIDER_COUNT_MISMATCH' WHERE job_id=$1",[job.id]);
+    for(const [status,ad_status] of [['error','active'],['captured','unknown'],['captured','inactive']]){
+      await db.query('UPDATE ad_provider_assets SET status=$2,payload=$3 WHERE job_id=$1',[job.id,status,{ad_status}]);
+      assert.deepEqual(await check(),[]);
+    }
+    await db.query('UPDATE ad_provider_assets SET payload=$2 WHERE job_id=$1',[job.id,{ad_status:'active'}]);
+    assert.deepEqual(await check(),[{brand:'Telsim'}]);
+    const retry=await db.query("UPDATE ad_cloud_jobs SET status='error' WHERE batch_key LIKE 'provider-source-recheck-%' RETURNING id");
+    await db.query(`INSERT INTO ad_provider_runs(job_id,state,last_error,max_run_usd,created_at)
+      VALUES($1,'error','PROVIDER_AUTH_FAILED',0.10,NOW()+INTERVAL '15 minutes')`,[retry.rows[0].id]);
+    await check();
+    assert.equal((await db.query("SELECT id FROM ad_cloud_jobs WHERE batch_key LIKE 'provider-credential-recovery-%'")).rows.length,0);
+  }finally{await db.close()}
+});
+
 test('an empty detail result with a confirmed positive count gets one recheck, an ambiguous count does not',async()=>{
   const db=await fixture();
   try{

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {PGlite} from '@electric-sql/pglite';
 import {SCHEMA_SQL} from '../src/schema.js';
 import {HOME_INTERNET_SOURCES} from '../src/home-internet.js';
-import {localCloudTime,queueCloudReview,persistCloudCapture} from '../src/ad-cloud.js';
+import {localCloudTime,queueCloudReview,queueProviderHandoff,persistCloudCapture} from '../src/ad-cloud.js';
 import {runProviderTick,getProviderStatus} from '../src/ad-provider-worker.js';
 import {adLibraryUrl} from '../src/ad-library-url.js';
 import {recordAdStatus} from '../src/ad-live.js';
@@ -41,6 +41,83 @@ async function fixture(overrides={}) {
 }
 async function toImport(f) {assert.equal((await f.tick()).status,'running');f.advance(15000);assert.equal((await f.tick()).status,'importing');}
 async function toDownload(f) {await toImport(f);assert.equal((await f.tick()).status,'downloading');}
+
+for(const [returned,total,expected] of [[10,10,'complete'],[5,10,'partial'],[5,5,'partial'],[10,null,'partial']]){
+  test(`Telsim 5/10 with 16 assets: isolated recheck ${returned}/${total} stays within budget and ends ${expected}`,async()=>{
+    const calls=[];
+    let retry=false;
+    const f=await fixture({
+      startProviderRun:async source=>{
+        calls.push(['detail',adLibraryUrl(source)]);
+        retry=!!source.recheck_min_ads;
+        return {id:retry?'retryDetail':'dailyDetail',status:'RUNNING'};
+      },
+      startProviderCountRun:async source=>{
+        calls.push(['count',adLibraryUrl(source)]);
+        return {id:retry?'retryCount':'dailyCount',status:'RUNNING'};
+      },
+      getProviderItems:async()=>{
+        // Different IDs on the second run. The two sets of five must never be added together.
+        const items=Array.from({length:retry?returned:5},(_,i)=>rawAd(String((retry?200000:100000)+i),retry?1:i?3:4));
+        if(retry)items.push({pageID:'164143610515',isResultComplete:true,totalCount:returned});
+        return {items,total:items.length,count:items.length,offset:0};
+      },
+      readProviderSourceCount:async()=>retry?total:10
+    });
+    try{
+      const {db,options}=f;
+      const tomorrow=new Date(options.now());tomorrow.setUTCHours(36,0,0,0);
+      f.advance(+tomorrow-+options.now());
+      const day=localCloudTime(options.now()).day;
+      const handoff=()=>queueProviderHandoff(db,HOME_INTERNET_SOURCES,options.owner,{env,now:options.now()});
+      const finishRun=async()=>{
+        await toDownload(f);
+        for(let i=0;i<15;i++){
+          const result=await f.tick();
+          if(['complete','partial'].includes(result.status))return result;
+          f.advance(30000);
+        }
+        assert.fail('provider did not finish');
+      };
+      await db.query("UPDATE ad_cloud_jobs SET batch_key=$1 WHERE brand='Telsim'",['daily-'+day]);
+      await db.query(`INSERT INTO ad_provider_runs(job_id,state,max_run_usd)
+        SELECT id,'complete',0.10 FROM ad_cloud_jobs WHERE brand<>'Telsim'`);
+      const first=await finishRun();
+      assert.deepEqual([first.status,first.ads,first.expected_ads,first.captured],['partial',5,10,16]);
+      const firstRun=async()=>(await db.query('SELECT * FROM ad_provider_runs WHERE job_id=$1',[first.job_id])).rows[0];
+      const before=await firstRun();
+      assert.deepEqual((await handoff()).brands,['Telsim']);
+      assert.equal((await handoff()).queued,0);
+      const job=(await db.query("SELECT * FROM ad_cloud_jobs WHERE batch_key LIKE 'provider-source-recheck-%'")).rows[0];
+      assert.equal(job.source_json.recheck_min_ads,10);
+      assert.equal(job.source_json.ad_library_url,adLibraryUrl(job.source_json));
+      assert.equal(+job.available_at,+before.finished_at+900000);
+      f.advance(899999);
+      assert.equal((await f.tick()).status,'idle');
+      f.advance(1);
+      options.env={...env,APIFY_DAILY_BUDGET_USD:'0.10'};
+      assert.equal((await f.tick()).status,'daily_budget');
+      assert.equal(calls.length,2);
+      options.env=env;
+      const second=await finishRun();
+      assert.equal(second.status,expected);
+      assert.equal(second.ads,returned);
+      assert.deepEqual(calls.map(c=>c[0]),['detail','count','detail','count']);
+      assert.equal(calls[0][1],calls[1][1]);
+      assert.notEqual(calls[0][1],calls[2][1]);
+      assert.equal(calls[2][1],calls[3][1]);
+      if(total===5)assert.ok(second.coverage_reasons.includes('recheck_count_decreased'));
+      const status=await getProviderStatus(db,{env,now:options.now()});
+      assert.equal(status.reserved_today_usd,0.2);
+      const latest=status.runs.find(r=>r.brand==='Telsim');
+      assert.equal(latest.list_matches_latest_scan,expected==='complete'?false:null);
+      const previous=await db.query("SELECT DISTINCT ad_status FROM ad_live_status WHERE ad_id LIKE '1%'");
+      assert.deepEqual(previous.rows,[{ad_status:expected==='complete'?'inactive':'active'}]);
+      assert.equal((await handoff()).queued,0);
+      assert.deepEqual(await firstRun(),before);
+    }finally{await f.db.close()}
+  });
+}
 
 test('excluded Xrealnet jobs stay in history without reconciliation, capture or a spend reservation',async()=>{
   let reconciles=0;

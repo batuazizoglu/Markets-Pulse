@@ -2,7 +2,7 @@ import {randomUUID,createHash} from 'node:crypto';
 import {getCloudSourceCoverage,getMonitoredAdSources} from './ad-source-coverage.js';
 import {adScanAudit} from './ad-scan-audit.js';
 import {AD_LIFECYCLE_DEFAULTS,getAdLifecyclePolicy,liveAdWindow,recordAdStatus,retireMissingAds} from './ad-live.js';
-import {socialDirectory,verifiedFixedIspPageId} from './isp-registry.js';
+import {ISP_SOCIALS,socialDirectory,verifiedFixedIspPageId} from './isp-registry.js';
 import {captureCloudAds,adLibrarySource} from './ad-cloud-capture.js';
 import {captureTransportStatus} from './ad-capture-proxy.js';
 import {getProxyPoolStatus,selectCaptureProxy,recordProxyResult,canFailoverProxy} from './ad-proxy-pool.js';
@@ -68,6 +68,17 @@ export async function queueNewCloudSources(pool,sources,owner){
     return added;
   });
 }
+// A count mismatch can also mean too many IDs, missing media, or a conflicting
+// summary. Only re-query a clean, underfilled Telsim dataset. Never count cards.
+async function needsDetailRecheck(db,source,run){
+  if(source.page_id!==ISP_SOCIALS.Telsim.page_id || run.no_items_reported || run.rows_rejected ||
+    run.count_last_error!=='PROVIDER_COUNT_MISMATCH' || run.expected_ads<=0)return false;
+  const {rows:[result]}=await db.query(`SELECT COUNT(DISTINCT ad_id)::int AS ads,
+    BOOL_AND(status='captured' AND page_id=$2 AND (payload->>'ad_status') IS NOT DISTINCT FROM 'active') AS valid
+    FROM ad_provider_assets WHERE job_id=$1`,[run.job_id,source.page_id]);
+  return result.valid && result.ads>0 && result.ads<run.expected_ads;
+}
+
 export async function queueProviderHandoff(pool,sources,owner,{env=process.env,now=new Date()}={}){
   if(providerConfig(env).mode!=='apify')return {recovered:0,queued:0,brands:[]};
   return transaction(pool,async db=>{
@@ -94,13 +105,19 @@ export async function queueProviderHandoff(pool,sources,owner,{env=process.env,n
       // Accepted or ambiguous provider starts must never be duplicated. A credential
       // rejection before a supplier run exists is different: after key rotation it is
       // safe to create one durable, day-scoped recovery job without mutating history.
-      const history=(await db.query(`SELECT p.state,p.run_id,p.last_error,p.finished_at,p.limit_reached,p.source_exhausted,p.expected_ads,p.no_items_reported,j.batch_key FROM ad_provider_runs p
+      const history=(await db.query(`SELECT p.job_id,p.state,p.run_id,p.last_error,p.finished_at,p.limit_reached,p.source_exhausted,
+        p.expected_ads,p.no_items_reported,p.count_last_error,p.rows_rejected,j.batch_key,
+        j.source_json->>'recheck_min_ads' AS recheck_min_ads FROM ad_provider_runs p
         JOIN ad_cloud_jobs j ON j.id=p.job_id WHERE j.source_json->>'page_id'=$1
         ORDER BY p.created_at DESC,p.job_id DESC LIMIT 1`,[source.page_id])).rows[0];
-      const credentialRetry=history && history.state==='error' && !history.run_id &&
+      // A refused alternate lookup must not silently become a third lookup
+      // without its sort or minimum count. The next daily scan is independent.
+      const credentialRetry=history && history.state==='error' && !history.run_id && history.recheck_min_ads==null &&
         ['PROVIDER_AUTH_FAILED','PROVIDER_ACCESS_DENIED'].includes(history.last_error);
-      const sourceRetry=history?.state==='partial' && history.finished_at && history.run_id && history.source_exhausted && !history.limit_reached &&
-        history.batch_key==='daily-'+day && (history.last_error==='PROVIDER_SOURCE_ERROR' ||
+      const dailyPartial=history?.state==='partial' && history.finished_at && history.run_id && history.source_exhausted &&
+        !history.limit_reached && history.batch_key==='daily-'+day;
+      const detailRetry=dailyPartial && await needsDetailRecheck(db,source,history);
+      const sourceRetry=dailyPartial && (detailRetry || history.last_error==='PROVIDER_SOURCE_ERROR' ||
           (history.no_items_reported&&history.last_error==='PROVIDER_COUNT_MISMATCH'&&history.expected_ads>0));
       if(history&&!credentialRetry&&!sourceRetry)continue;
       // A future retry remains the source's existing queue entry; never shorten its wait.
@@ -109,12 +126,17 @@ export async function queueProviderHandoff(pool,sources,owner,{env=process.env,n
       if(queued.rows.length)continue;
       // Avoid hammering the same failing page, even across a worker restart.
       const availableAt=sourceRetry?new Date(Math.max(+now,+new Date(history.finished_at)+15*60000)):now;
+      // Persist the query on this ticket so detail, count and lost-start
+      // reconciliation always use the same URL, even across restarts.
+      const target=detailRetry?{...source,ad_library_sort:'total_impressions',recheck_min_ads:history.expected_ads}:source;
+      if(detailRetry)target.ad_library_url=adLibrarySource(target);
       const result=await db.query(`INSERT INTO ad_cloud_jobs(batch_key,brand,source_json,note,available_at)
         VALUES($1,$2,$3::jsonb,$4,$5)
         ON CONFLICT(batch_key,brand) DO NOTHING RETURNING id`,[
         sourceRetry?'provider-source-recheck-'+day+'-'+source.page_id:
           credentialRetry?'provider-credential-recovery-'+day+'-'+source.page_id:'provider-source-'+source.page_id,
-        source.brand,JSON.stringify(source),sourceRetry?'Günlük kontrolde sağlayıcı kaynak hatası bildirdi; kaynak yeniden kontrol edilecek.':credentialRetry
+        source.brand,JSON.stringify(target),detailRetry?'Reklam ayrıntıları bildirilen toplamın altında kaldı. Sayfa yeniden kontrol edilecek.':
+          sourceRetry?'Günlük kontrolde sağlayıcı kaynak hatası bildirdi; kaynak yeniden kontrol edilecek.':credentialRetry
           ?'Sağlayıcı anahtarı yenilendi; ücretli çalışma başlamadan reddedilen aktarım yeniden kuyruğa alındı.'
           :'Doğrulanmış reklam sayfası ilk sağlayıcı aktarımı için kuyruğa alındı.',availableAt
       ]);

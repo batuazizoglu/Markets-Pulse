@@ -32,13 +32,15 @@ function paragraphChunks(value,limit=550){
   while(remaining.length>limit){let end=remaining.lastIndexOf(' ',limit);if(end<limit/2)end=limit;chunks.push(remaining.slice(0,end));remaining=remaining.slice(end).trimStart()}
   if(remaining)chunks.push(remaining);return chunks;
 }
-export function adVisualReportHtml(data,{mode='email',imageSrc=image=>'cid:'+image.cid}={}){
+export function adVisualReportHtml(data,{mode='email',dailyCoverage,imageSrc=image=>'cid:'+image.cid}={}){
   if(!data)return '';
   const maxAge=Number(data.visibility?.max_observation_age_hours)||30;
   const stale=!data.checked_at||Date.now()-+new Date(data.checked_at)>maxAge*3600000;
   const stamp=data.checked_at?dateLabel(data.checked_at):'Henüz inceleme yok';
   const rows=data.rows||[];
-  let html='<section class="ad-report" data-report-mode="'+(mode==='pdf'?'pdf':'email')+'" style="margin:24px 0;font-family:Arial,sans-serif;font-size:14px;line-height:1.55;color:#172d3c"><div class="ad-report-header"><h2 style="font-size:22px;margin:0 0 10px">Reklam Görsel Analizi</h2><p style="margin:0 0 16px;color:#526572">Son kontrol: '+esc(stamp)+'. '+(stale?'İnceleme güncel değil. ':data.status!=='ok'?'Kapsam kısmi; kaynak durumunu kontrol edin. ':'')+(data.last_error?'Son veri aktarımı başarısız. ':'')+'Dönemde '+rows.filter(x=>x.event_type==='first_seen').length+' ilk gözlem, '+rows.filter(x=>x.event_type==='changed').length+' teklif / durum değişikliği. İlk gözlem reklamın o gün yayına başladığı anlamına gelmez.</p></div>';
+  const warning=dailyCoverage ? (dailyCoverage.state==='complete'?'':dailyCoverage.message)
+    : stale?'İnceleme güncel değil.':data.status!=='ok'?'Kapsam kısmi; kaynak durumunu kontrol edin.':'';
+  let html='<section class="ad-report" data-report-mode="'+(mode==='pdf'?'pdf':'email')+'" style="margin:24px 0;font-family:Arial,sans-serif;font-size:14px;line-height:1.55;color:#172d3c"><div class="ad-report-header"><h2 style="font-size:22px;margin:0 0 10px">Reklam Görsel Analizi</h2><p style="margin:0 0 16px;color:#526572">Son kontrol: '+esc(stamp)+'. '+(warning?esc(warning)+' ':'')+(data.last_error?'Son veri aktarımı başarısız. ':'')+'Dönemde '+rows.filter(x=>x.event_type==='first_seen').length+' ilk gözlem, '+rows.filter(x=>x.event_type==='changed').length+' teklif / durum değişikliği. İlk gözlem reklamın o gün yayına başladığı anlamına gelmez.</p></div>';
   if(data.image_summary){const summary=data.image_summary;html+='<p class="ad-report-image-summary" style="margin:0 0 16px;color:#526572">'+esc(summary.prepared)+' kayıtta reklam görseli kullanıldı. '+(summary.limited?esc(summary.limited)+' kayıt, rapor boyutunu sınırlamak için metin olarak gösterildi. ':'')+(summary.unavailable?esc(summary.unavailable)+' kaydın görseli hazırlanamadı; analiz ve kaynak bağlantısı korundu. ':'')+'Görselin oranı ve teklif koşulları korunur; tam kanıt arşivde saklanır.</p>'}
   for(const [key,label] of reportCategories(data,rows)){
     const group=rows.filter(x=>x.analysis_json?.category===key);
