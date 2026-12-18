@@ -36,6 +36,7 @@ app.use('/api',(req,res,next)=>{
   next();
 });
 app.get('/api/auth/me',async(req,res)=>{await req.previewCase.gate;res.json({user:{id:1,first_name:'Deniz',last_name:'Örnek',username:'demo',role:req.previewCase.role,email:'demo@example.test'}})});
+app.get('/api/bthk/reports',async(_,res)=>res.type('json').send(await readFile('src/bthk-archive.json','utf8')));
 app.get('/api/summary',(_,res)=>res.json({active_products:3,changes_today:3,changes_24h:3,sources:[source]}));
 app.get('/api/packages',(_,res)=>res.json(packages));
 app.get('/api/comparison',(_,res)=>res.json({rows:packages.map(p=>({...p,current_name_version:p.name,current_data_gb:p.data_gb,previous_data_gb:p.data_gb,current_price_try:p.price_try,previous_price_try:p.price_try+100,previous_version_id:1,changed:true}))}));
@@ -122,7 +123,7 @@ try{
       assert.match(await page.$eval('#executiveInsights',el=>el.textContent),/Genel/);
       await check(page,role,id+' dashboard');await screenshot(page,role,width,'dashboard');
 
-      await go(page,'market-share');await page.waitForSelector('#market-share-section',{visible:true});
+      await go(page,'market-share');await page.waitForSelector('#market-share-section .ms-mobile',{visible:true});
       assert.match(await page.$eval('#market-share-section',el=>el.innerText),/KKTCELL/);
       assert.equal(await page.$$eval('.topbar .actions>.live,.topbar .actions>.btn',els=>els.some(el=>el.checkVisibility())),false);
       await check(page,role,id+' market share');await screenshot(page,role,width,'market-share');

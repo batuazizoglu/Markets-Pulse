@@ -109,7 +109,7 @@ for(const role of ['standard','admin'])test(role+' opens BTHK market share by de
     const check=()=>{
       assert.equal(w.location.hash,'#market-share');
       assert.equal(d.querySelector('.app-nav-btn[aria-current="page"]').dataset.route,'market-share');
-      assert.match(assertHeader(f,'Pazar Payı').querySelector('p').textContent,/BTHK.*2026/);
+      assert.match(assertHeader(f,'Pazar Payı').querySelector('p').textContent,/BTHK.*2023/);
       assert.deepEqual([...d.querySelectorAll('[data-route-section].route-visible')].map(el=>el.id),['market-share-section']);
       assert.equal(shareActivations.at(-1),'#market-share');
     };

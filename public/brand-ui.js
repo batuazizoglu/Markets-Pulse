@@ -1,7 +1,7 @@
 (()=>{
 const routes={
   dashboard:{label:'Dashboard',desc:'Pazarın nabzı, kritik gelişmeler, aksiyonlar ve yönetici özeti.',ids:['market-pulse-section','dashboard-insights-section','overview']},
-  'market-share':{label:'Pazar Payı',desc:'BTHK’nin 2026 raporlarıyla KKTC mobil ve internet pazarlarını karşılaştırın.',ids:['market-share-section']},
+  'market-share':{label:'Pazar Payı',desc:'BTHK raporlarıyla 2023’ten bugüne KKTC mobil ve internet pazarlarını karşılaştırın.',ids:['market-share-section']},
   competitor:{label:'Rakip Takip',desc:'Değişiklik akışı, günlük değişim, Telsim paketleri ve kaynak sağlığı.',ids:['competitorViews','changes-section','daily-market-section','packages-section','historySection','source-health-section','sources-section']},
   home:{label:'Ev İnterneti',desc:'KKTC sabit internet pazarında fiyat, hız, teknoloji, TCO ve rakip hareketleri.',ids:['home-internet-section']},
   ads:{label:'Reklam Analizi',desc:'AI tarafından kategorilere ayrılan rakip reklamları, görsel teklifler ve değişimler.',ids:['ad-visual-section']},

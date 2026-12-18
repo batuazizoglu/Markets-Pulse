@@ -1,3 +1,4 @@
+import {registerBthkRoutes} from './bthk.js';
 import express from 'express';
 import cron from 'node-cron';
 import path from 'path';
@@ -44,6 +45,7 @@ app.get('/api/health', async (req,res)=>{
 registerReportMediaRoutes(app,pool);
 localChrome.register(app);
 registerAuth(app,pool,path.join(__dirname,'..','public'));
+const bthk=registerBthkRoutes(app,pool,{mail:sendPreparedEmail});
 registerSocialWatchRoutes(app,pool,HOME_INTERNET_SOURCES);
 registerAdVisualRoutes(app,pool,HOME_INTERNET_SOURCES,{cloudStatus:()=>getCloudStatus(pool,{sources:HOME_INTERNET_SOURCES})});
 registerCloudRoutes(app,pool,HOME_INTERNET_SOURCES);
@@ -308,6 +310,7 @@ app.listen(port,()=>console.log(`Markets Pulse / Telsim Watch listening on ${por
   }));
 }
 const timezone=process.env.TZ||'Asia/Famagusta';
+if (bthk.auto) cron.schedule('15 9 * * *',()=>bthk.check().catch(()=>console.warn('[bthk] günlük kontrol tamamlanamadı')),{timezone:'Asia/Famagusta'});
 const schedule=process.env.SCAN_CRON || '0 * * * *';
 cron.schedule(schedule,()=>scanGsmAndNotify('scheduled').catch(e=>console.error('scheduled scan failed',e)),{timezone});
 cron.schedule('5 * * * *',()=>captureBenchmarkHistory(false).catch(e=>console.error('benchmark history capture failed',e)),{timezone});
