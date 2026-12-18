@@ -1,6 +1,7 @@
 (()=>{
 const routes={
   dashboard:{label:'Dashboard',desc:'Pazarın nabzı, kritik gelişmeler, aksiyonlar ve yönetici özeti.',ids:['market-pulse-section','dashboard-insights-section','overview']},
+  'market-share':{label:'Pazar Payı',desc:'BTHK’nin 2026 raporlarıyla KKTC mobil ve internet pazarlarını karşılaştırın.',ids:['market-share-section']},
   competitor:{label:'Rakip Takip',desc:'Değişiklik akışı, günlük değişim, Telsim paketleri ve kaynak sağlığı.',ids:['competitorViews','changes-section','daily-market-section','packages-section','historySection','source-health-section','sources-section']},
   home:{label:'Ev İnterneti',desc:'KKTC sabit internet pazarında fiyat, hız, teknoloji, TCO ve rakip hareketleri.',ids:['home-internet-section']},
   ads:{label:'Reklam Analizi',desc:'AI tarafından kategorilere ayrılan rakip reklamları, görsel teklifler ve değişimler.',ids:['ad-visual-section']},
@@ -13,6 +14,7 @@ const routes={
 };
 const icon={
 dashboard:'<svg viewBox="0 0 24 24" fill="none"><path d="M4 13h6V4H4v9Zm10 7h6v-9h-6v9ZM4 20h6v-3H4v3Zm10-13h6V4h-6v3Z" stroke-width="1.7"/></svg>',
+'market-share':'<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M10 3a9 9 0 1 0 11 11H10V3Zm4 0v7h7a9 9 0 0 0-7-7Z" stroke-width="1.7" stroke-linejoin="round"/></svg>',
 competitor:'<svg viewBox="0 0 24 24" fill="none"><circle cx="11" cy="11" r="6" stroke-width="1.7"/><path d="m16 16 4 4M11 8v6M8 11h6" stroke-width="1.7"/></svg>',
 home:'<svg viewBox="0 0 24 24" fill="none"><path d="M3 11.5 12 4l9 7.5M5.5 10v10h13V10M9 20v-6h6v6" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M16.5 7.7c1.4.6 2.5 1.7 3.1 3.1M15 10c.7.3 1.2.8 1.5 1.5" stroke-width="1.4" stroke-linecap="round"/></svg>',
 ads:'<svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="16" rx="2" stroke="currentColor" stroke-width="1.7"/><path d="m4 16 5-5 4 4 3-3 5 5" stroke="currentColor" stroke-width="1.7"/></svg>',
@@ -132,6 +134,7 @@ function applyRoute(route=currentRoute()){
   const competitorViews=document.getElementById('competitorViews'),trends=document.getElementById('trend-analysis-section');
   if(route==='trends'&&competitorViews&&trends&&competitorViews.nextElementSibling!==trends)competitorViews.insertAdjacentElement('afterend',trends);
   if(route==='segment'&&window.setBmSegment)window.setBmSegment('Genel');
+  if(route==='market-share')window.MarketPulseShare?.activate();
   if(route==='trends')window.MarketPulseTrends?.activate();
   if(route==='evidence'&&window.EvidenceArchive)window.EvidenceArchive.activate();
   if(route==='reports')loadReportStatus();

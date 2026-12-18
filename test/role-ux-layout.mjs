@@ -64,7 +64,7 @@ const server=app.listen(0,'127.0.0.1');await new Promise(resolve=>server.once('l
 const origin='http://127.0.0.1:'+server.address().port;
 const technical=/Comparable Product Engine|Competitive Position Score|\bPrimary\b|\bSecondary\b|\bReject\b|override|shadow|\bmotor\b|metodoloji|baseline|kaynak sağlığı|tarama|bulutta tara|şimdi tara|provider|reklam sağlayıcısı|kuyru|queue|worker|proxy|apify|\bHTTP\b|parser|PostgreSQL|SMTP|\bcron\b|\bJSON\b|\bHTML\b|\bPNG\b|AI inceleme|AI sonucu beklenen/i;
 let browser;
-const titles={dashboard:'Dashboard',competitor:'Rakip Takip',home:'Ev İnterneti',ads:'Reklam Analizi',compare:'Ürün Karşılaştırma',trends:'Rakip Takip',evidence:'Kanıt Arşivi',reports:'Raporlar'};
+const titles={dashboard:'Dashboard','market-share':'Pazar Payı',competitor:'Rakip Takip',home:'Ev İnterneti',ads:'Reklam Analizi',compare:'Ürün Karşılaştırma',trends:'Rakip Takip',evidence:'Kanıt Arşivi',reports:'Raporlar'};
 async function checkHeader(page,route){
   assert.equal(await page.$$eval('h1',els=>els.length),1,route+' needs one page heading');
   assert.equal(await page.$eval('.topbar .brand.page-brand #viewTitle h1',el=>el.textContent.trim()),titles[route]);
@@ -88,7 +88,7 @@ async function go(page,route){
 }
 async function screenshot(page,role,width,route){
   await page.evaluate(()=>window.scrollTo(0,0));
-  await page.screenshot({path:`${output}/${role}-${route}-${width}.jpg`,type:'jpeg',quality:75,fullPage:route==='trends'||route==='trends-dark'});
+  await page.screenshot({path:`${output}/${role}-${route}-${width}.jpg`,type:'jpeg',quality:75,fullPage:route==='trends'||route==='trends-dark'||route==='market-share'});
 }
 try{
   const executablePath=['/usr/bin/google-chrome','/usr/bin/chromium','/usr/bin/chromium-browser'].find(existsSync);
@@ -121,6 +121,24 @@ try{
       await page.waitForSelector('.mp-move');await page.waitForSelector('.bm-score-card');
       assert.match(await page.$eval('#executiveInsights',el=>el.textContent),/Genel/);
       await check(page,role,id+' dashboard');await screenshot(page,role,width,'dashboard');
+
+      await go(page,'market-share');await page.waitForSelector('#market-share-section',{visible:true});
+      assert.match(await page.$eval('#market-share-section',el=>el.innerText),/KKTCELL/);
+      assert.equal(await page.$$eval('.topbar .actions>.live,.topbar .actions>.btn',els=>els.some(el=>el.checkVisibility())),false);
+      await check(page,role,id+' market share');await screenshot(page,role,width,'market-share');
+      const chooseShare = async value => {
+        const selector = '[data-ms-value="'+value+'"]';
+        // Clear the sticky header and the mobile bottom navigation before tapping.
+        await page.$eval(selector,el=>el.scrollIntoView({block:'center',behavior:'instant'}));
+        await page.locator(selector).click();
+      };
+      await chooseShare('registered');
+      assert.equal(await page.$eval('.ms-ring strong',el=>el.textContent),'1.220.622');
+      await chooseShare('revenue');
+      assert.match(await page.$eval('.ms-bars',el=>el.innerText),/Lifecell.*24,4/s);
+      await chooseShare('Q2');
+      assert.equal(await page.$eval('.ms-ring strong',el=>el.textContent),'1.214.157');
+      await check(page,role,id+' market share alternate metrics');
 
       await go(page,'competitor');await page.waitForSelector('.tl',{visible:true});
       assert.match(await page.$eval('#timeline',el=>el.innerText),/600.*500/s);
@@ -217,8 +235,8 @@ try{
   }
   assert.deepEqual(unknown,[],'all production API requests need explicit fixtures');
   const files=(await readdir(output)).filter(name=>name.endsWith('.jpg'));
-  assert.equal(files.length,36);
+  assert.equal(files.length,40);
   const bytes=(await Promise.all(files.map(file=>stat(output+'/'+file)))).reduce((total,file)=>total+file.size,0);
-  assert.ok(bytes<5*1024*1024,'36 JPEG artifacts, including full trend pages, should stay below 5 MiB');
+  assert.ok(bytes<5*1024*1024,'40 JPEG artifacts, including full trend and market share pages, should stay below 5 MiB');
   console.log('ROLE_UX_SCREENSHOTS '+files.length+' JPEGs, '+bytes+' bytes');
 }finally{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve))}

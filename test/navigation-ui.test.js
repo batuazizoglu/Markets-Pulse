@@ -18,6 +18,7 @@ async function fixture(role='standard',hash='#dashboard'){
   d.querySelector('main.shell').insertAdjacentHTML('beforeend','<section id="benchmark-section"></section><section id="home-internet-section"></section><section id="ad-visual-section"></section><section id="trend-analysis-section"></section>');
   const benchmarkSegments=[];w.setBmSegment=segment=>benchmarkSegments.push(segment);
   const trendActivations=[];w.MarketPulseTrends={activate:()=>{trendActivations.push(w.location.hash);return Promise.resolve()}};
+  const shareActivations=[];w.MarketPulseShare={activate:()=>shareActivations.push(w.location.hash)};
   w.fetch=async raw=>{
     const url=new URL(raw,w.location.href);requests.push(url);
     const data={
@@ -31,7 +32,7 @@ async function fixture(role='standard',hash='#dashboard'){
   };
   for(const script of scripts)w.eval(script);
   await w.loadAll();await tick();await tick();
-  return {dom,w,d,requests,benchmarkSegments,trendActivations};
+  return {dom,w,d,requests,benchmarkSegments,trendActivations,shareActivations};
 }
 function assertHeader(f,title){
   const header=f.d.querySelector('.topbar .brand.page-brand #viewTitle');
@@ -45,6 +46,7 @@ function assertHeader(f,title){
   assert.ok(f.d.querySelector('.app-side-brand img'),'Sidebar keeps its brand identity');
   assert.equal(f.d.getElementById('competitorViews').classList.contains('route-visible'),['competitor','trends'].includes(f.d.body.dataset.view));
   assert.equal(f.d.getElementById('trend-analysis-section').classList.contains('route-visible'),f.d.body.dataset.view==='trends');
+  assert.equal(f.d.getElementById('market-share-section').classList.contains('route-visible'),f.d.body.dataset.view==='market-share');
   return header;
 }
 function assertCompetitorView(f,view){
@@ -98,6 +100,25 @@ for(const role of ['standard','admin'])test(role+' navigation nests trends and k
       assert.equal(d.querySelector('.app-nav-btn[data-route="settings"]'),null);
       w.MarketPulseUI.go('settings');assertHeader(f,'Dashboard');
     }
+  }finally{f.dom.window.close()}
+});
+
+for(const role of ['standard','admin'])test(role+' opens BTHK market share by deep link and menu without changing live views',async()=>{
+  const f=await fixture(role,'#market-share');try{
+    const {w,d,shareActivations}=f;
+    const check=()=>{
+      assert.equal(w.location.hash,'#market-share');
+      assert.equal(d.querySelector('.app-nav-btn[aria-current="page"]').dataset.route,'market-share');
+      assert.match(assertHeader(f,'Pazar Payı').querySelector('p').textContent,/BTHK.*2026/);
+      assert.deepEqual([...d.querySelectorAll('[data-route-section].route-visible')].map(el=>el.id),['market-share-section']);
+      assert.equal(shareActivations.at(-1),'#market-share');
+    };
+    check();
+    const before=shareActivations.length;
+    w.MarketPulseUI.go('dashboard');await tick();assertHeader(f,'Dashboard');
+    assert.equal(shareActivations.length,before);
+    d.querySelector('.app-nav-btn[data-route="market-share"]').click();await tick();
+    check();assert.ok(shareActivations.length>before);
   }finally{f.dom.window.close()}
 });
 
