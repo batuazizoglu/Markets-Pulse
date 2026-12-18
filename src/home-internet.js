@@ -898,9 +898,13 @@ function recordedProduct(value){
 // Attribute history from the scan that recorded it, not today's catalogue. A
 // removed package is no longer in that scan, but its original offer is retained
 // in old_value. Source definitions only fill gaps in older records.
-export async function loadHomeInternetChanges(pool,{start,end=new Date()}={}){
+export async function loadHomeInternetChanges(pool,{start,end=new Date(),limit,onLimit}={}){
   const params=[new Date(end).toISOString()],where=['c.detected_at < $1::timestamptz'];
   if(start!=null){params.push(new Date(start).toISOString());where.push('c.detected_at >= $2::timestamptz')}
+  // Optional cap applies before card validation. Preserve unbounded report reads by default.
+  const max=limit==null?null:Math.max(1,Math.min(250,Math.trunc(Number(limit)||1)));
+  if(max!=null)params.push(max+1);
+  const limitSql=max==null?'':' LIMIT $'+params.length;
   const result=await pool.query(`SELECT c.*,s.source_name,s.source_url,s.technology,s.ownership_group,
     event.product _event_product
     FROM home_internet_changes c
@@ -911,9 +915,11 @@ export async function loadHomeInternetChanges(pool,{start,end=new Date()}={}){
         (CASE WHEN jsonb_typeof(s.source_meta_json->'campaigns')='array' THEN s.source_meta_json->'campaigns' ELSE '[]'::jsonb END)
       ) item WHERE item->>'product_key'=c.product_key LIMIT 1
     ) event ON TRUE
-    WHERE ${where.join(' AND ')} ORDER BY c.detected_at DESC,c.id DESC`,params);
+    WHERE ${where.join(' AND ')} ORDER BY c.detected_at DESC,c.id DESC${limitSql}`,params);
+  if(max!=null&&result.rows.length>max)onLimit?.();
   const definitions=new Map(HOME_INTERNET_SOURCES.map(source=>[source.slug,source]));
-  return result.rows.flatMap(({_event_product,...row})=>{
+  const rows=max==null?result.rows:result.rows.slice(0,max);
+  return rows.flatMap(({_event_product,...row})=>{
     const source=definitions.get(row.source_slug);
     const stored=recordedProduct(row.change_type==='removed'?row.old_value:row.change_type==='added'?row.new_value:null);
     const product=stored||_event_product||{};

@@ -19,7 +19,9 @@
     "express": "^4.21.2",
     "node-cron": "^3.0.3",
     "nodemailer": "^6.9.16",
+    "pdfjs-dist": "4.10.38",
     "pg": "^8.13.1",
+    "pptxgenjs": "4.0.1",
     "proxy-chain": "3.0.1",
     "puppeteer": "^24.16.0",
     "sharp": "^0.34.5",
@@ -27,6 +29,7 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.5.8",
-    "jsdom": "^26.1.0"
+    "jsdom": "^26.1.0",
+    "jszip": "3.10.1"
   }
 }

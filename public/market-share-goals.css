@@ -1,0 +1,47 @@
+#ms-goals-area {grid-column:1 / -1; min-width:0}
+.msg-grid {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px}
+.msg-grid .ms-panel {gap:14px}
+.msg-title,.msg-line {display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:5px 12px}
+.msg-title>div {flex:1; min-width:145px}
+.msg-title label {width:105px}
+.msg-grid strong {display:block; font-size:clamp(25px,3cqw,35px); line-height:1.25; letter-spacing:-1px; color:var(--ms-ink)}
+.msg-title strong {margin-top:7px}
+.msg-grid label {display:grid; gap:5px; font-size:13px; font-weight:600; color:var(--ms-hint)}
+.msg-grid input {background:var(--ms-surface); border:1px solid var(--ms-line); color:var(--ms-ink); padding:9px 11px; border-radius:9px; font:inherit; font-size:16px; width:100%; min-width:0}
+.msg-grid input[aria-invalid=true] {border-color:var(--ms-down)}
+.msg-track {height:10px; align-self:stretch; background:var(--ms-wash); border-radius:8px; overflow:hidden}
+.msg-track i {display:block; background:var(--ms-blue); height:100%; border-radius:8px}
+.msg-track [data-progress="isp"] {background:#0fa8b5}
+.msg-grid p,.msg-line {font-size:13px; color:var(--ms-hint); line-height:1.5}
+.msg-line b {color:var(--ms-ink)}
+.msg-goal p {margin-top:7px}
+.msg-grid .ms-head {min-height:0}
+.msg-grid button {font-size:12px; min-height:32px; border-radius:8px; padding:6px 9px; color:var(--ms-link); background:var(--ms-wash)}
+.msg-grid button:hover {box-shadow:inset 0 0 0 1px var(--ms-link)}
+.msg-fields {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px}
+.msg-presets {display:flex; gap:7px; flex-wrap:wrap}
+.msg-grid summary {font-weight:640; font-size:14px}
+.msg-grid details {border-top:1px solid var(--ms-line); padding-top:14px}
+.msg-grid details>*+* {margin-top:12px}
+.msg-grid [data-scenario]:not([hidden]) {display:grid; gap:10px}
+.msg-grid .msg-error {color:var(--ms-down)}
+.msg-output .msg-track {background:var(--ms-coral)}
+.msg-output .msg-track i {border-radius:0}
+.msg-output .msg-line [data-result="change"] {font-size:14px; font-weight:670; color:var(--ms-link)}
+.msg-needed {display:grid; gap:9px; margin-top:auto; padding:14px; border-radius:10px; background:var(--ms-wash)}
+.msg-needed h3 {font-size:15px}
+.msg-note {grid-column:1/-1}
+@container market-share (max-width:850px) {
+  .msg-grid {grid-template-columns:1fr; gap:12px}
+  .msg-grid button {min-height:38px}
+}
+@container market-share (max-width:440px) {
+  .msg-grid .ms-panel {gap:12px}
+  .msg-title label {width:86px}
+  .msg-grid label,.msg-line,.msg-grid p {font-size:12px}
+  .msg-grid h2 {font-size:15px}
+  .msg-grid .msg-title>div {min-width:120px}
+  .msg-grid details p,.msg-grid details .msg-fields {margin-top:10px}
+  .msg-fields {gap:8px}
+  .msg-grid .msg-presets button {flex-grow:1}
+}

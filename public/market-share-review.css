@@ -1,0 +1,37 @@
+#ms-review {grid-column:1/-1; min-width:0}
+#ms-review:empty {display:none}
+.msr-panel {gap:12px}
+.msr-panel p,.msr-source {font-size:13px; color:var(--ms-hint); line-height:1.55}
+.msr-actions,.msr-options,.msr-source {display:flex; align-items:center; flex-wrap:wrap; gap:9px}
+.msr-panel button {padding:9px 13px; font-size:13px; border-radius:9px; background:var(--ms-wash); color:var(--ms-link)}
+.msr-panel button.msr-primary {background:#164fe0; color:white}
+.msr-panel button:disabled {background:var(--ms-wash); color:var(--ms-hint); cursor:not-allowed}
+.msr-panel button:not(:disabled):hover {box-shadow:0 0 0 2px var(--ms-blue)}
+.msr-options {padding:14px 16px; background:var(--ms-wash); border-radius:10px; color:var(--ms-hint); font-size:13px; gap:8px 26px}
+.msr-options b {color:var(--ms-ink); margin-inline-start:5px}
+.msr-status:empty {display:none}
+.msr-status {padding:11px 14px; background:var(--ms-wash); color:var(--ms-ink); border-inline-start:3px solid var(--ms-blue)}
+.msr-item {border-top:1px solid var(--ms-line); padding-top:12px}
+.msr-item summary {font-weight:690}
+.msr-item[open]>*+* {margin-top:12px}
+.msr-source {justify-content:space-between}
+.msr-issues {padding:12px; background:var(--ms-down-bg); color:var(--ms-down); border-radius:9px}
+.msr-issues p {color:inherit; overflow-wrap:anywhere}
+.msr-tables,.msr-shares {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; align-items:start}
+.msr-tables th {overflow-wrap:anywhere}
+.msr-tables td {white-space:nowrap}
+.msr-tables table+table {margin-top:12px}
+.msr-shares table+table {margin-top:0}
+.msr-confirm {display:flex; align-items:start; gap:10px; line-height:1.55; font-size:13px; cursor:pointer; padding:13px; border-radius:9px; background:var(--ms-wash)}
+.msr-confirm input {flex:none; width:19px; height:19px; margin:0; accent-color:#164fe0}
+@container market-share (max-width:970px) {
+  .msr-tables {grid-template-columns:1fr}
+}
+@container market-share (max-width:560px) {
+  .msr-shares {grid-template-columns:1fr}
+  .msr-panel .ms-head {align-items:start; flex-direction:column}
+  .msr-panel button {font-size:12px; padding:10px}
+  .msr-options {display:grid}
+  .msr-tables :is(th,td) {font-size:12px}
+  .msr-tables tr>:nth-child(2) {padding-inline-end:4px}
+}
