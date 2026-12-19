@@ -109,16 +109,21 @@
     </article>`;
   }
 
-  function ispCard(report, prev) {
-    const key = state.isp, values = report[key], prior = prev?.[key];
+  function ispComparison(report, prev, key) {
+    const values = report[key], prior = prev?.[key];
     const lead = Object.keys(values).filter(n => n !== 'Diğer').slice(0,2);
     const gap = values[lead[0]] - values[lead[1]];
     const priorGap = prior && prior[lead[0]] - prior[lead[1]];
+    return `<div aria-hidden="${key !== state.isp}">${esc(lead[0])} ile ${esc(lead[1])} arasındaki ${ispLabels[key].toLocaleLowerCase('tr-TR')} payı farkı
+        <b>${number(gap, 1)} puan</b>${Number.isFinite(priorGap) ? ` <span>(${label(prev)} döneminde ${number(Math.abs(priorGap), 1)} puan)</span>` : ''}.</div>`;
+  }
+
+  function ispResults(report, prev) {
+    const key = state.isp, values = report[key], prior = prev?.[key];
     const scale = Math.max(50, Math.ceil(Math.max(...Object.values(values)) / 10) * 10);
-    return `<article class="ms-panel ms-isp">
-      <div class="ms-head"><h2>İnternet servis sağlayıcıları</h2>${control('isp', 'İnternet pazar payı ölçütü', ispLabels)}</div>
-      <div class="ms-callout">${esc(lead[0])} ile ${esc(lead[1])} arasındaki ${ispLabels[key].toLocaleLowerCase('tr-TR')} payı farkı
-        <b>${number(gap, 1)} puan</b>${Number.isFinite(priorGap) ? ` <span>(${label(prev)} döneminde ${number(Math.abs(priorGap), 1)} puan)</span>` : ''}.</div>
+    return `<div class="ms-callout ms-isp-comparison" aria-live="polite">
+        ${Object.keys(ispLabels).map(metric => ispComparison(report, prev, metric)).join('')}
+      </div>
       <table class="ms-bars" aria-label="${report.id} İSS ${ispLabels[key]} payları">
         <thead><tr><th scope="col">Sağlayıcı</th><th scope="col">${ispLabels[key]} payı</th>${prev ? `<th scope="col">Fark (${prev.id})</th>` : ''}</tr></thead>
         <tbody>${Object.entries(values).map(([name,value]) => `<tr>
@@ -127,7 +132,13 @@
           ${prev ? `<td>${delta(!Object.hasOwn(prior,name) ? null : value - prior[name], 1)}</td>` : ''}
         </tr>`).join('')}</tbody>
       </table>
-      <div class="ms-foot"><span>İlk ${Object.keys(values).length - 1} sağlayıcı ve diğerleri<span class="ms-scale"> · Ölçek %0–${scale}</span></span>${source(report, 'isp', 'İSS · PDF')}</div>
+      <div class="ms-foot"><span>İlk ${Object.keys(values).length - 1} sağlayıcı ve diğerleri<span class="ms-scale"> · Ölçek %0–${scale}</span></span>${source(report, 'isp', 'İSS · PDF')}</div>`;
+  }
+
+  function ispCard(report, prev) {
+    return `<article class="ms-panel ms-isp">
+      <div class="ms-head"><h2>İnternet servis sağlayıcıları</h2>${control('isp', 'İnternet pazar payı ölçütü', ispLabels)}</div>
+      <div class="ms-isp-results">${ispResults(report, prev)}</div>
     </article>`;
   }
 
@@ -419,6 +430,16 @@
       focus='[data-ms-key="quarter"][aria-pressed=true]';
     } else if(msKey && state[msKey]!==msValue) {
       state[msKey]=msValue;
+      if(msKey==='isp') {
+        // Keep the tapped control and Chrome's scroll anchor in the document.
+        const card=button.closest('.ms-isp');
+        for(const option of card.querySelectorAll('[data-ms-key="isp"]')) {
+          option.setAttribute('aria-pressed',String(option===button));
+        }
+        const report=byKey(`${state.year}-${state.quarter}`);
+        card.querySelector('.ms-isp-results').innerHTML=ispResults(report,reports[reports.indexOf(report)-1]);
+        return;
+      }
       focus=`[data-ms-key="${msKey}"][aria-pressed=true]`;
     } else return;
     render();

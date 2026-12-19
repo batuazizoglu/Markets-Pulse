@@ -78,9 +78,9 @@ async function checkIspTaps(page){
       rect('.ms-bars tbody td').left,rect('.ms-isp .ms-foot').top];
   });
   const failures=[];
-  for(const width of [320,360,375,390,412,430]){
+  for(const width of [320,345,360,375,390,412,430]){
     await page.setViewport({width,height:812,isMobile:true,hasTouch:true});
-    if(width===320)await page.goto(origin+'/#market-share',{waitUntil:'domcontentloaded'});
+    if(width===320)await page.goto(origin+'/#market-share',{waitUntil:'networkidle0'});
     await page.waitForSelector('.ms-isp .ms-switch',{visible:true});
     await page.$eval('.ms-isp .ms-switch',async el=>{
       await document.fonts.ready;

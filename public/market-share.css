@@ -81,6 +81,11 @@ html[data-theme="dark"] #market-share-section {
 .ms-layout tr>:first-child {text-align:left; padding-right:8px}
 .ms-layout tr:not(:last-child),.ms-layout thead {border-bottom:1px solid var(--ms-line)}
 .ms-layout thead th {font-size:12px; color:var(--ms-hint); font-weight:580}
+.ms-isp-results {display:flex; flex-direction:column; flex:1; min-width:0}
+/* Both captions size the same grid cell, even when one wraps to an extra line. */
+.ms-isp-comparison {display:grid; grid-template-columns:minmax(0,1fr)}
+.ms-isp-comparison>div {grid-area:1/1}
+.ms-isp-comparison>[aria-hidden=true] {visibility:hidden}
 .ms-bars {margin-bottom:10px; flex:1}
 .ms-bars tbody tr:last-child {color:var(--ms-hint)}
 .ms-bars tr>:first-child {width:28%}
@@ -134,7 +139,8 @@ html[data-theme="dark"] #market-share-section {
   .ms-label span {margin-left:auto}
   .ms-split {justify-content:center}
   .ms-books {grid-template-columns:repeat(auto-fit,minmax(184px,1fr))}
-  .ms-bars tr>:first-child {width:31%}
+  .ms-bars {table-layout:fixed}
+  .ms-bars tr>:first-child {width:31%; overflow-wrap:anywhere}
   .ms-switch button {min-height:36px}
 }
 @container market-share (max-width:600px) {
@@ -177,7 +183,9 @@ html[data-theme="dark"] #market-share-section {
   .ms-layout thead th {font-size:11px}
   .ms-layout tr>:first-child {padding-right:5px}
   .ms-bars .ms-delta {font-size:11px}
-  .ms-bar-value {grid-template-columns:1fr 44px; gap:3px}
+  .ms-bars tr>:first-child {width:36%}
+  .ms-bars tr>:nth-child(3) {width:26%}
+  .ms-bar-value {grid-template-columns:minmax(0,1fr) 44px; gap:3px}
   .ms-totals {grid-template-columns:1fr; gap:10px}
   .ms-totals div {display:grid; grid-template-columns:1fr 1fr; gap:0 6px}
   .ms-totals span {grid-column:1/-1}
