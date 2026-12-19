@@ -77,6 +77,15 @@ function ensureViews(){
     <div class="section-title report-heading"><span id="reportEmailBadge" class="view-chip">E-posta kontrol ediliyor…</span></div>
     <div id="reportStatusStrip" data-admin-only class="report-status-strip"><div><b>Otomatik dağıtım</b><span>Durum yükleniyor…</span></div></div>
     <div class="report-grid report-grid-4">
+      <article class="report-card release-report" hidden>
+        <div>
+          <strong>Yeni Eklenenler</strong>
+          <h3>Pazar Payı ekran rehberi</h3>
+          <p>5 yeni ekranı tanıyın. 15 çeyreği 11 göstergeyle karşılaştırın ve yeni hatların pazar payınıza etkisini hesaplayın.</p>
+        </div>
+        <a class="btn primary" href="/api/reports/releases/market-share" target="_blank" rel="noopener noreferrer" aria-label="Rehberi aç (Pazar Payı, yeni sekme)">Rehberi aç ↗</a>
+        ${isAdmin()?'<p id="releaseReportStatus" data-admin-only role="status">Gönderim bilgisi yükleniyor…</p>':''}
+      </article>
       <article class="report-card"><div class="report-icon">☀</div><h3>Günlük Yönetici Özeti</h3><p>Son 24 saatin önemli rakip hamleleri, pazar durumu ve aksiyon önerileri.</p><div class="report-actions"><button class="btn primary" onclick="MarketPulseUI.reportDownload('daily')">PDF İndir</button><button class="btn" data-report-email onclick="MarketPulseUI.sendReport('daily',this)">Hesabıma Gönder</button></div></article>
       <article class="report-card"><div class="report-icon">7</div><h3>Haftalık Markets Pulse PDF</h3><p>7 günlük skor değişimi, segment trendleri, önemli Telsim hamleleri, değişiklik özeti ve seçilmiş görsel kanıtlar.</p><div class="report-actions"><button class="btn primary" onclick="MarketPulseUI.reportDownload('weekly')">PDF İndir</button><button class="btn" data-report-email onclick="MarketPulseUI.sendReport('weekly',this)">Hesabıma Gönder</button></div></article>
       <article class="report-card"><div class="report-icon">30</div><h3>Aylık Birleşik Yönetici Raporu</h3><p>Son 30 gün: mobil rekabet ve segment seyri, Telsim hamleleri, ev interneti, Superbox / Red Box, kanıt kapsamı ve gelecek dönem aksiyonları. Güncel kataloglar ayrıca gösterilir; takvim ayı kapanışı değildir.</p><div class="report-actions"><button class="btn primary" onclick="MarketPulseUI.reportDownload('monthly')">PDF İndir</button><button class="btn" data-report-email onclick="MarketPulseUI.sendReport('monthly',this)">Hesabıma E-posta Gönder</button></div></article>
@@ -192,9 +201,88 @@ async function sendReport(type,btn){
   }catch(e){alert(e.message||String(e))}
   finally{if(btn){btn.disabled=false;btn.textContent=original}loadReportStatus()}
 }
+const releasePath='/api/reports/releases/market-share';
+async function updateRelease(action,data,button){
+  const box=document.getElementById('releaseReportStatus');
+  button.disabled=true;
+  try{
+    const r=await fetch(releasePath+'/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+    const result=await r.json();
+    if(!r.ok)throw new Error(result.error||'İşlem tamamlanamadı.');
+    await loadReleaseReportStatus();
+  }catch(error){
+    box.textContent=error.message+' Durumu yenileyerek kontrol edin.';
+    button.disabled=false;
+  }
+}
+function releaseControls(card,d){
+  let panel=card.querySelector('.release-controls');
+  if(panel?.dataset.status===d.status&&panel.dataset.count===String(d.total)&&panel.dataset.time===String(d.scheduled_at))return;
+  panel?.remove();
+  if(!['missing','ready','scheduled'].includes(d.status))return;
+  panel=document.createElement('form');
+  panel.className='release-controls';
+  panel.dataset.status=d.status;
+  panel.dataset.count=d.total;
+  panel.dataset.time=d.scheduled_at;
+  panel.setAttribute('data-admin-only','');
+  card.append(panel);
+  if(d.status==='missing'){
+    panel.innerHTML='<label>Onaylı Pazar Payı rehberi <input type="file" accept=".eml" required></label><button class="btn" type="submit">Rehberi yayımla</button>';
+    panel.onsubmit=async e=>{
+      e.preventDefault();
+      const file=panel.querySelector('input').files[0];
+      if(!file||file.size>350000){alert('Onaylı .eml dosyasını seçin.');return}
+      await updateRelease('publish',{source:await file.text()},panel.querySelector('button'));
+    };
+  }else if(d.status==='ready'&&d.can_schedule){
+    panel.innerHTML='<label>Gönderim günü (12.00 KKTC) <input type="date" required></label><button type="submit" class="btn">Tek seferlik gönderimi planla</button>';
+    panel.onsubmit=e=>{
+      e.preventDefault();
+      const date=panel.querySelector('input').value;
+      if(date&&confirm('Pazar Payı rehberi '+date.split('-').reverse().join('.')+' saat 12.00’de (KKTC) tüm aktif kullanıcılara bir kez gönderilsin mi? Şu anda '+d.total+' alıcı var.')){
+        updateRelease('schedule',{date,audience:'active-users',count:d.total},panel.querySelector('button'));
+      }
+    };
+  }else if(d.status==='scheduled'){
+    panel.innerHTML='<button class="btn" type="button">Gönderimi iptal et</button>';
+    panel.querySelector('button').onclick=e=>{
+      if(confirm('Pazar Payı rehberinin planlı gönderimi iptal edilsin mi?'))updateRelease('cancel',{scheduled_at:d.scheduled_at},e.currentTarget);
+    };
+  }else panel.remove();
+}
+async function loadReleaseReportStatus(){
+  const card=document.querySelector('#reports-section .release-report');
+  if(!card)return;
+  const box=card.querySelector('#releaseReportStatus');
+  try{
+    const r=await fetch(releasePath+(isAdmin()?'/status':'/available'),{cache:'no-store'});
+    if(!r.ok)throw new Error();
+    const d=await r.json();
+    if(!isAdmin()){card.hidden=!d.available;return}
+    card.hidden=false;
+    card.querySelector('a').hidden=d.status==='missing';
+    releaseControls(card,d);
+    if(d.status==='missing'){box.textContent='Yayımladığınız rehber Raporlar bölümünde görünür. E-posta gönderimi ayrıca planlanır.';return}
+    if(d.status==='ready'){
+      box.textContent='Rehber yayında. Gönderim planlanmadı. '+d.total+' aktif alıcı.'+(d.can_schedule?'':' Gönderim bağlantısını ve alıcıları kontrol edin.');
+      return;
+    }
+    const states={scheduled:'Planlandı',sending:'Gönderiliyor',accepted:'Sağlayıcı kabul etti',partial:'Kısmi gönderim',expired:'Gönderim süresi doldu',unconfigured:'E-posta yapılandırılmadı',empty:'Uygun alıcı yok'};
+    if(!Object.hasOwn(states,d.status)||!d.scheduled_at)throw new Error();
+    const info=['Tek seferlik gönderim',reportFmtTime(d.scheduled_at)+' (KKTC)',states[d.status]];
+    const counts={total:'alıcı',accepted:'e-posta sağlayıcı tarafından kabul edildi',pending:'bekleyen',failed:'başarısız',unknown:'sonucu belirsiz',skipped:'atlanan'};
+    for(const [key,label] of Object.entries(counts)){
+      if(key==='accepted'&&d.status==='accepted'&&d.total===d.accepted)continue;
+      if(Number.isSafeInteger(d[key])&&d[key]>0)info.push(d[key]+' '+label);
+    }
+    box.textContent=info.join(' · ');
+  }catch{if(box){card.hidden=false;box.textContent='Gönderim bilgisi alınamadı. Durumu yenileyin.'}}
+}
 async function loadReportStatus(){
   const badge=document.getElementById('reportEmailBadge'),strip=document.getElementById('reportStatusStrip'),historyBox=document.getElementById('reportHistory');
   if(!badge&&!strip&&!historyBox)return;
+  const releaseStatus=loadReleaseReportStatus();
   try{
     const r=await fetch('/api/reports/status',{cache:'no-store'});if(!r.ok)throw new Error('Rapor durumu alınamadı');
     const d=await r.json(),em=d.email||{};
@@ -206,6 +294,7 @@ async function loadReportStatus(){
       historyBox.innerHTML=rows.length?'<div class="table-wrap"><table class="data-table report-history-table"><thead><tr><th>Tarih</th><th>Rapor</th><th>Tetikleme</th><th>Durum</th><th>Alıcı</th><th>Boyut</th><th>Hata</th></tr></thead><tbody>'+rows.map(x=>'<tr><td>'+reportFmtTime(x.generated_at)+'</td><td><b>'+String(x.report_type||'')+'</b></td><td>'+String(x.trigger_type||'')+'</td><td><span class="status '+(x.delivery_status==='sent'?'ok':x.delivery_status==='error'?'err':'warn')+'">'+String(x.delivery_status||'')+'</span></td><td>'+((x.recipients||[]).join(', ')||'—')+'</td><td>'+reportBytes(x.file_size_bytes)+'</td><td class="error-text">'+String(x.error||'—')+'</td></tr>').join('')+'</tbody></table></div>':'<div class="empty">Henüz rapor üretim kaydı yok.</div>';
     }
   }catch(e){console.error(e);if(badge)badge.textContent='Rapor durumu alınamadı'}
+  await releaseStatus;
 }
 
 function csv(rows){

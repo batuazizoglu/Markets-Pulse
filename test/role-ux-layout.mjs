@@ -56,6 +56,8 @@ app.get('/api/evidence',(_,res)=>res.json(evidence));
 app.get('/api/evidence/:id',(_,res)=>res.json({...record,packages,changes,previous:null}));
 app.get('/api/snapshots/:id/:kind',(_,res)=>res.type('jpeg').send(jpeg));
 app.get('/api/reports/status',(_,res)=>res.json({email:{configured:true,daily_cron:'0 8 * * *',weekly_cron:'0 8 * * 1',timezone:'Asia/Famagusta',recipients:['demo@example.test'],from:'reports@example.test'},recent_runs:[{generated_at:at,report_type:'daily',trigger_type:'cron',delivery_status:'sent',recipients:['demo@example.test'],file_size_bytes:120000}]}));
+app.get('/api/reports/releases/market-share/available',(_,res)=>res.json({available:true}));
+app.get('/api/reports/releases/market-share/status',(_,res)=>res.json({scheduled_at:'2026-12-20T10:00:00Z',status:'scheduled',total:21}));
 app.get('/api/admin/match-review',(_,res)=>res.json({effective_counts:{Primary:3,Secondary:1,Review:1,Reject:1},override_count:1}));
 app.get('/api/admin/users',(_,res)=>res.json({users:[{id:1,first_name:'Deniz',last_name:'Örnek',username:'demo',email:'demo@example.test',role:'admin',active:true}]}));
 app.use('/api',(req,res)=>{unknown.push(req.originalUrl);res.status(404).json({error:'Unexpected fixture API'})});
@@ -88,7 +90,7 @@ async function go(page,route){
   await page.waitForFunction(route=>document.body.dataset.view===route,{},route);
 }
 async function screenshot(page,role,width,route){
-  await page.evaluate(()=>window.scrollTo(0,0));
+  await page.evaluate(()=>window.scrollTo({top:0,left:0,behavior:'instant'}));
   await page.screenshot({path:`${output}/${role}-${route}-${width}.jpg`,type:'jpeg',quality:75,fullPage:route==='trends'||route==='trends-dark'||route==='market-share'});
 }
 try{
@@ -213,6 +215,9 @@ try{
       await page.locator('#evClose').click();await screenshot(page,role,width,'evidence');
 
       await go(page,'reports');await page.waitForFunction(()=>document.querySelector('#reportEmailBadge')?.textContent.includes('gönderilebilir'));
+      await page.waitForSelector('.release-report a[href="/api/reports/releases/market-share"]',{visible:true});
+      if(role==='admin')await page.waitForFunction(()=>document.querySelector('#releaseReportStatus')?.innerText.includes('Planlandı'));
+      else assert.ok(!requests.some(r=>r.caseId===id&&r.path==='/reports/releases/market-share/status'));
       assert.ok(await page.$$eval('#reports-section .report-card .btn.primary',els=>els.filter(el=>el.checkVisibility()).length)>=6);
       assert.ok(await page.$$eval('#reports-section [data-report-email]',els=>els.filter(el=>el.checkVisibility()).every(el=>!el.disabled)));
       if(role==='admin')assert.match(await page.evaluate(()=>document.body.innerText),/E-posta altyapısı/);
