@@ -68,6 +68,39 @@ const origin='http://127.0.0.1:'+server.address().port;
 const technical=/Comparable Product Engine|Competitive Position Score|\bPrimary\b|\bSecondary\b|\bReject\b|override|shadow|\bmotor\b|metodoloji|baseline|kaynak sağlığı|tarama|bulutta tara|şimdi tara|provider|reklam sağlayıcısı|kuyru|queue|worker|proxy|apify|\bHTTP\b|parser|PostgreSQL|SMTP|\bcron\b|\bJSON\b|\bHTML\b|\bPNG\b|AI inceleme|AI sonucu beklenen/i;
 let browser;
 const titles={dashboard:'Dashboard','market-share':'Pazar Payı',competitor:'Rakip Takip',home:'Ev İnterneti',ads:'Reklam Analizi',compare:'Ürün Karşılaştırma',trends:'Rakip Takip',evidence:'Kanıt Arşivi',reports:'Raporlar'};
+async function checkIspTaps(page){
+  // A locator click can auto-scroll and hide a jump. Position once and tap screen coordinates.
+  const measure=()=>page.evaluate(async()=>{
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    const rect=selector=>document.querySelector(selector).getBoundingClientRect();
+    const toggle=rect('.ms-isp .ms-switch');
+    return [scrollX,scrollY,toggle.left,toggle.top,rect('.ms-bars').top,
+      rect('.ms-bars tbody td').left,rect('.ms-isp .ms-foot').top];
+  });
+  const failures=[];
+  for(const width of [320,360,375,390,412,430]){
+    await page.setViewport({width,height:812,isMobile:true,hasTouch:true});
+    if(width===320)await page.goto(origin+'/#market-share',{waitUntil:'domcontentloaded'});
+    await page.waitForSelector('.ms-isp .ms-switch',{visible:true});
+    await page.$eval('.ms-isp .ms-switch',async el=>{
+      await document.fonts.ready;
+      window.scrollTo({top:scrollY+el.getBoundingClientRect().top-innerHeight/3,behavior:'instant'});
+    });
+    const before=await measure();
+    assert.ok(before[1]>0,'test requires a scrolled page');
+    for(const [value,share] of [['revenue','%24,4'],['subscribers','%20,3']]){
+      const selector='[data-ms-key="isp"][data-ms-value="'+value+'"]';
+      const {x,y,width:w,height:h}=await page.$eval(selector,el=>el.getBoundingClientRect().toJSON());
+      await page.touchscreen.tap(x+w/2,y+h/2);
+      const after=await measure();
+      assert.equal(await page.$eval(selector,el=>el.getAttribute('aria-pressed')),'true');
+      assert.equal(await page.$eval('.ms-bars tbody tr:nth-child(2) td',el=>el.textContent.trim()),share);
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'page overflow at '+width);
+      if(before.some((v,i)=>Math.abs(v-after[i])>1))failures.push({width,value,before,after});
+    }
+  }
+  assert.deepEqual(failures,[],'ISP tap moved the viewport, control or table: '+JSON.stringify(failures));
+}
 async function checkHeader(page,route){
   assert.equal(await page.$$eval('h1',els=>els.length),1,route+' needs one page heading');
   assert.equal(await page.$eval('.topbar .brand.page-brand #viewTitle h1',el=>el.textContent.trim()),titles[route]);
@@ -234,6 +267,7 @@ try{
         const audit=requests.filter(r=>r.caseId===id);
         assert.ok(audit.every(r=>r.method==='GET'&&r.query.refresh!=='1'&&!r.path.startsWith('/admin/')&&!r.path.includes('/pending')&&!r.path.includes('/scan')&&!r.path.includes('/analyze')),JSON.stringify(audit));
       }
+      if(role==='standard' && width===390)await checkIspTaps(page);
       assert.deepEqual(errors,[],id+' browser errors');assert.deepEqual(external,[],id+' external requests');
       console.log('ROLE_UX_LAYOUT '+id+' OK');
     }catch(error){await page.screenshot({path:`${output}/${id}-failure.jpg`,type:'jpeg',quality:75,fullPage:false}).catch(()=>{});throw error}
