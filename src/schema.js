@@ -148,6 +148,31 @@ CREATE TABLE IF NOT EXISTS report_runs (
 CREATE INDEX IF NOT EXISTS idx_report_runs_type_time ON report_runs(report_type,generated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_report_runs_delivery ON report_runs(delivery_status,generated_at DESC);
 
+-- A signed-off release can be published without scheduling mail. Separate
+-- receipts let a restarted process resume only work it has never attempted.
+CREATE TABLE IF NOT EXISTS release_reports (
+  report_key TEXT PRIMARY KEY,
+  source_eml TEXT NOT NULL,
+  media_id TEXT NOT NULL UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_by BIGINT NOT NULL,
+  scheduled_at TIMESTAMPTZ,
+  scheduled_by BIGINT,
+  scope TEXT,
+  started_at TIMESTAMPTZ,
+  finished_at TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS release_report_deliveries (
+  report_key TEXT NOT NULL REFERENCES release_reports(report_key),
+  user_id BIGINT NOT NULL,
+  address_digest TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','sending','accepted','failed','unknown','skipped')),
+  claimed_at TIMESTAMPTZ,
+  finished_at TIMESTAMPTZ,
+  PRIMARY KEY(report_key,user_id),
+  UNIQUE(report_key,address_digest)
+);
+
 CREATE TABLE IF NOT EXISTS gsm_change_notifications (
   batch_key TEXT PRIMARY KEY,
   scan_ids BIGINT[] NOT NULL,

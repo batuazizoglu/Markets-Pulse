@@ -280,6 +280,17 @@ html[data-theme="dark"] body.branded-app :is(.mp-score,.bm-pos,.status){font-wei
 
 /* Reporting center */
 .report-grid-4{grid-template-columns:repeat(2,minmax(0,1fr))}
+.release-report{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px}
+.release-report[hidden],.release-report [hidden]{display:none!important}
+.release-controls{display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:13px;min-width:0}
+.release-controls label{font-weight:600;max-width:100%;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.release-controls input{border:1px solid var(--line);border-radius:8px;max-width:100%;min-width:0;padding:8px;color:var(--ink);background:var(--surface)}
+.release-report>div{flex:1 1 32rem}
+.release-report strong{display:inline-block;background:var(--mp-yellow);color:var(--mp-deep);padding:3px 9px;border-radius:6px;font-size:11px;margin-bottom:8px}
+.release-report h3{font-size:17px}
+.release-report p{margin:0;font-size:12px;line-height:1.55}
+.release-report a{display:inline-flex;align-items:center;text-decoration:none}
+#releaseReportStatus{flex-basis:100%;border-top:1px solid var(--line);padding-top:10px;color:var(--ink)}
 .report-status-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:12px}
 .report-status-strip>div{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:11px 12px;box-shadow:var(--shadow)}
 .report-status-strip b{display:block;color:var(--ink);font-size:10px;margin-bottom:3px}

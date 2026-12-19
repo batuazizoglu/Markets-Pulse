@@ -24,7 +24,9 @@ async function fixture(role='standard',hash='#dashboard'){
     const data={
       '/api/auth/me':{user:{id:1,role,first_name:'Test',last_name:'User',username:'test'}},
       '/api/summary':{sources:[]},'/api/packages':[],'/api/comparison':{rows:[]},'/api/value-index':[],
-      '/api/benchmark':{segment_scores:[],overall_score:{}},'/api/reports/status':{email:{configured:false},recent_runs:[]}
+      '/api/benchmark':{segment_scores:[],overall_score:{}},'/api/reports/status':{email:{configured:false},recent_runs:[]},
+      '/api/reports/releases/market-share/available':{available:true},
+      '/api/reports/releases/market-share/status':{status:'scheduled',scheduled_at:'2026-12-20T10:00:00Z',total:21}
     }[url.pathname];
     if(url.pathname==='/api/market-pulse')return {ok:true,json:async()=>marketPulseFromRows([],Number(url.searchParams.get('days')),new Date())};
     assert.notEqual(data,undefined,'Unexpected endpoint '+url.pathname);
@@ -103,6 +105,30 @@ for(const role of ['standard','admin'])test(role+' navigation nests trends and k
   }finally{f.dom.window.close()}
 });
 
+for(const role of ['standard','admin'])test(role+' sees the read-only release guide, only admins request dispatch status',async()=>{
+  const f=await fixture(role,'#reports');try{
+    const {w,d,requests}=f,card=d.querySelector('#reports-section .release-report'),link=card.querySelector('a');
+    assert.match(card.textContent,/Yeni Eklenenler.*Pazar Payı.*5 yeni ekran.*15 çeyreği 11 göstergeyle/s);
+    assert.equal(link.pathname,'/api/reports/releases/market-share');
+    assert.equal(link.target,'_blank');assert.ok(link.relList.contains('noopener'));
+    assert.equal(card.hidden,false);assert.equal(card.querySelector('[data-report-email]'),null);
+    const status=card.querySelector('#releaseReportStatus');
+    assert.equal(requests.some(url=>url.pathname===link.pathname+'/status'),role==='admin');
+    if(role==='standard'){assert.equal(status,null);assert.equal(card.querySelector('form,button'),null);return}
+    assert.match(card.querySelector('button').textContent,/iptal et/);
+    assert.match(status.textContent,/20\.12\.2026 12:00 \(KKTC\).*Planlandı.*21 alıcı/);
+    const original=w.fetch;
+    let response={ok:true,json:async()=>({status:'partial',scheduled_at:'2026-12-20T10:00:00Z',total:21,accepted:18,failed:1,unknown:1,skipped:1,email:'private@example.test'})};
+    w.fetch=async url=>url===link.pathname+'/status'?response:original(url);
+    await w.MarketPulseUI.loadReportStatus();
+    assert.match(status.textContent,/Kısmi gönderim.*18 e-posta sağlayıcı tarafından kabul edildi.*1 başarısız.*1 sonucu belirsiz.*1 atlanan/);
+    assert.doesNotMatch(status.textContent,/@|teslim/i);
+    response={ok:false};await w.MarketPulseUI.loadReportStatus();
+    assert.match(status.textContent,/Gönderim bilgisi alınamadı/);
+    assert.ok(link.isConnected);
+  }finally{f.dom.window.close()}
+});
+
 for(const role of ['standard','admin'])test(role+' opens BTHK market share by deep link and menu without changing live views',async()=>{
   const f=await fixture(role,'#market-share');try{
     const {w,d,shareActivations}=f;
@@ -159,4 +185,39 @@ test('the shared 7/30/90-day selection survives Dashboard and nested trend navig
     }
     assert.ok(!f.benchmarkSegments.includes('Tümü'),'Shared market navigation does not mutate the independent benchmark');
   }finally{f.dom.window.close()}
+});
+
+test('release settings require an explicit schedule action and an active-user count',async()=>{
+  const {w,d,dom}=await fixture('admin','#reports');
+  try{
+    let state={status:'missing',total:21};
+    const url='/api/reports/releases/market-share',writes=[];
+    const get=w.fetch;
+    w.fetch=async (path,options)=>{
+      if(path===url+'/status')return {ok:true,json:async()=>state};
+      if(path===url+'/schedule'){
+        writes.push(JSON.parse(options.body));state={status:'scheduled',scheduled_at:'2026-12-20T10:00:00Z',total:21};
+        return {ok:true,json:async()=>state};
+      }
+      return get(path);
+    };
+    await w.MarketPulseUI.loadReportStatus();
+    const card=d.querySelector('.release-report');
+    assert.equal(card.querySelector('a').hidden,true);
+    assert.ok(card.querySelector('input[type=file]'));
+    assert.equal(card.querySelector('input[type=date]'),null);
+    state={status:'ready',can_schedule:true,total:21};
+    await w.MarketPulseUI.loadReportStatus();
+    assert.equal(card.querySelector('a').hidden,false);
+    const input=card.querySelector('input[type=date]');
+    input.value='2026-12-20';
+    w.confirm=()=>false;
+    card.querySelector('button').click();
+    assert.equal(writes.length,0);
+    w.confirm=question=>/20\.12\.2026.*12\.00.*21 alıcı/.test(question);
+    card.querySelector('button').click();
+    await until(()=>card.querySelector('#releaseReportStatus').textContent.includes('Planlandı'));
+    assert.deepEqual(writes,[{date:'2026-12-20',audience:'active-users',count:21}]);
+    assert.equal(card.querySelector('input'),null);
+  }finally{dom.window.close()}
 });

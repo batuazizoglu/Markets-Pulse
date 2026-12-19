@@ -29,6 +29,9 @@ import { reportDays } from './report-data.js';
 import {registerSocialWatchRoutes} from './social-watch.js';
 import {registerAdVisualRoutes,getAdVisuals} from './ad-visual.js';
 import {createCloudWorker,getCloudStatus,registerCloudRoutes} from './ad-cloud.js';
+import {registerReleaseImages} from './release-email.js';
+import {registerReleaseRoutes} from './release-routes.js';
+import {productionScope,runReleaseDispatch} from './release-report.js';
 import {registerReportMediaRoutes} from './report-ad-media.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -43,8 +46,11 @@ app.get('/api/health', async (req,res)=>{
 });
 
 registerReportMediaRoutes(app,pool);
+registerReleaseImages(app,pool);
 localChrome.register(app);
 registerAuth(app,pool,path.join(__dirname,'..','public'));
+const releaseMailReady=()=>Boolean(process.env.REPORT_EMAIL_FROM&&(process.env.BREVO_API_KEY||process.env.SMTP_HOST));
+registerReleaseRoutes(app,pool,{configured:releaseMailReady});
 const bthk=registerBthkRoutes(app,pool,{mail:sendPreparedEmail});
 registerSocialWatchRoutes(app,pool,HOME_INTERNET_SOURCES);
 registerAdVisualRoutes(app,pool,HOME_INTERNET_SOURCES,{cloudStatus:()=>getCloudStatus(pool,{sources:HOME_INTERNET_SOURCES})});
@@ -317,6 +323,15 @@ cron.schedule('5 * * * *',()=>captureBenchmarkHistory(false).catch(e=>console.er
 cron.schedule(process.env.HOME_INTERNET_CRON||'12 * * * *',()=>scanHomeInternet(pool).catch(e=>console.error('home internet scan failed',e)),{timezone});
 cron.schedule(process.env.REPORT_DAILY_CRON||'0 8 * * *',()=>scheduledReportEmail('daily'),{timezone});
 cron.schedule(process.env.REPORT_WEEKLY_CRON||'15 8 * * 1',()=>scheduledReportEmail('weekly'),{timezone});
+// The one-off report is inert until an admin publishes and schedules it.
+// Check at minute boundaries and on restart. DB receipts fence concurrent processes.
+if(productionScope()){
+  const deliverRelease=()=>runReleaseDispatch(pool,{sendEmail:sendPreparedEmail})
+    .catch(()=>console.error('[release-report] dispatch unavailable'));
+  cron.schedule('* * * * *',deliverRelease,{timezone:'Asia/Famagusta'});
+  deliverRelease();
+}
+
 const adCloudTick=createCloudWorker(pool,HOME_INTERNET_SOURCES);
 const runAdCloud=()=>adCloudTick().catch(()=>console.error('[ad-cloud-worker] database unavailable'));
 setInterval(runAdCloud,60000).unref();
