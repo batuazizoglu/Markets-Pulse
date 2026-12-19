@@ -46,6 +46,25 @@ test('BTHK mobile uses headcounts before rounding and distinguishes active from 
   assert.deepEqual(texts('.ms-ring strong'), ['1.193.119']);
 });
 
+test('ISP changes keep the focused control and the surrounding report in place', t => {
+  const {window, find, texts} = fixture(t);
+  const buttons = ['revenue','subscribers'].map(key => find('[data-ms-value="' + key + '"]'));
+  const trend = find('.ms-trend');
+  const notes = find('.ms-notes');
+  for (const button of buttons) {
+    button.focus();
+    button.click();
+    assert.equal(window.document.activeElement, button);
+    assert.deepEqual(texts('.ms-isp [aria-pressed=true]'), [button.textContent]);
+    const copy = texts('.ms-isp-comparison [aria-hidden=false]');
+    assert.equal(copy.length, 1);
+    assert.ok(copy[0].includes(button.textContent.toLocaleLowerCase('tr-TR') + ' payı farkı'));
+    assert.equal(find('.ms-trend'), trend);
+    assert.equal(find('.ms-notes'), notes);
+    assert.equal(find('.ms-bars thead th:nth-child(2)').textContent, button.textContent + ' payı');
+  }
+});
+
 test('BTHK ISP lists preserve reported groups, rounding and unreported previous shares', t => {
   const {window, find, texts, select} = fixture(t);
   const names = () => texts('.ms-bars tbody th');
