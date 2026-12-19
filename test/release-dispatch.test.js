@@ -165,3 +165,32 @@ test('provider rejection and ambiguous connection failure stay distinct and neit
   assert.equal(status.pending,0);
   assert.doesNotMatch(JSON.stringify(status),/@example|test-token|synthetic|Network error|Rejected/);
 });
+
+test('after expiry a started batch reconciles stale claims and closes once without mailing late', async () => {
+  await db.query('UPDATE release_reports SET started_at=scheduled_at WHERE report_key=$1',[RELEASE_KEY]);
+  await db.query(`INSERT INTO release_report_deliveries(report_key,user_id,address_digest,state,claimed_at) VALUES
+    ($1,1,'opaque-1','accepted',$2),($1,2,'opaque-2','sending',$2),($1,3,'opaque-3','pending',NULL)`,
+    [RELEASE_KEY,new Date(due+590_000)]);
+  const h=harness();
+  await h.tick(due+600_000);
+  const grace=await h.status(due+600_000);
+  assert.equal(grace.skipped,1);
+  assert.equal(grace.pending,1);
+  assert.equal(grace.unknown,0);
+  assert.equal((await db.query('SELECT count(*)::int n FROM report_runs')).rows[0].n,0);
+  const late=due+800_000;
+  await Promise.all([h.tick(late),h.tick(late)]);
+  await h.tick(late+60_000);
+  const result=await h.status(late);
+  assert.equal(result.status,'partial');
+  assert.equal(result.accepted,1);
+  assert.equal(result.unknown,1);
+  assert.equal(result.skipped,1);
+  assert.equal(result.pending,0);
+  assert.equal(h.calls.length,0);
+  const {rows}=await db.query('SELECT delivery_status,meta_json FROM report_runs');
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].delivery_status,'partial');
+  assert.equal(rows[0].meta_json.unknown,1);
+  assert.equal(rows[0].meta_json.skipped,1);
+});

@@ -58,8 +58,8 @@ async function startBatch(pool,scope,now){
       [RELEASE_KEY,scope,new Date(now())]);
     if(!row)return;
     const deadline=+new Date(row.scheduled_at)+WINDOW;
-    if(now()>=deadline)return;
     if(!row.started_at){
+      if(now()>=deadline)return;
       for(const [email,id] of await audience(client)){
         await client.query("INSERT INTO release_report_deliveries(report_key,user_id,address_digest,state) VALUES($1,$2,$3,'pending')",
           [RELEASE_KEY,id,digest(email)]);
@@ -88,10 +88,17 @@ export async function runReleaseDispatch(pool,{scope=productionScope(),now=Date.
   if(!scope||typeof sendEmail!=='function')return;
   const report=await startBatch(pool,scope,now);
   if(!report)return;
-  const content=render(report.source_eml,report.media_id);
   // A crash between transport acceptance and receipt cannot safely be retried.
   await pool.query("UPDATE release_report_deliveries SET state='unknown',finished_at=$2 WHERE report_key=$1 AND state='sending' AND claimed_at<$3",
     [RELEASE_KEY,new Date(now()),new Date(now()-180000)]);
+  // Close the audience after the cutoff, but allow in-flight calls their
+  // normal receipt window. A later tick reconciles an abandoned last claim.
+  if(now()>=report.deadline){
+    await pool.query("UPDATE release_report_deliveries SET state='skipped',finished_at=$2 WHERE report_key=$1 AND state='pending'",
+      [RELEASE_KEY,new Date(now())]);
+    return finishBatch(pool,now);
+  }
+  const content=render(report.source_eml,report.media_id);
   const {rows}=await pool.query("SELECT user_id FROM release_report_deliveries WHERE report_key=$1 AND state='pending' ORDER BY user_id",[RELEASE_KEY]);
   for(const {user_id} of rows){
     if(now()>=report.deadline)break;
