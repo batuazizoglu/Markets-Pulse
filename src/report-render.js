@@ -1,4 +1,5 @@
 import puppeteer from 'puppeteer';
+import { dailyCoverage } from './daily-brief.js';
 import { REPORT_TZ, REPORT_NAMES, buildReportContext } from './report-data.js';
 import { monthlyOverviewHtml } from './monthly-report-content.js';
 import { reportChangeValue, reportChangeProduct } from './report-change-value.js';
@@ -37,6 +38,8 @@ function css(){
     .kpi strong{display:block;font-size:23px;line-height:1.25;margin:5px 0;color:#001484}
     .kpi small{display:block;color:#53627b;font-size:12px;line-height:1.4}
     .callout{border-left:4px solid #1d5aff;background:#f3f7ff;padding:12px 14px;border-radius:5px;margin:12px 0;orphans:3;widows:3;break-inside:avoid}
+    .daily-coverage ul{margin:8px 0 0;padding-left:18px}
+    .daily-coverage li+li{margin-top:5px}
     .callout.yellow{border-left-color:#e3b900;background:#fff9e2}
     table{width:100%;border-collapse:collapse;table-layout:fixed;margin:8px 0 18px;font-size:12px;line-height:1.45}
     thead{display:table-header-group;break-inside:avoid;break-after:avoid}tfoot{display:table-footer-group}
@@ -139,9 +142,13 @@ function homeBodyHtml(ctx){
     '<h2>Kaynak Sağlığı</h2><table class="source-health source-health-home"><thead><tr><th>Kaynak</th><th>Sağlayıcı</th><th>Durum</th><th>HTTP</th><th>Okunan</th><th>Yanıt</th></tr></thead><tbody>'+sourceRows+'</tbody></table>';
 }
 
-function dailyHomeSummaryHtml(ctx){
+function dailyHomeSummaryHtml(ctx,coverage){
   const d=ctx.daily_home;if(!d)return '';
   const fixed=d.fixed||{},fwa=d.fwa||{};
+  const emptyChanges=(domain,label)=>'<tr><td colspan="4">'+
+    (coverage?.domains.some(x=>x.domain===domain&&x.state!=='complete')
+      ?'Bu dönemde kayda geçen bir değişiklik bulunmuyor. Kapsam için Kaynak Sağlığı bölümüne bakın.'
+      :'Son 24 saatte '+label+' tarafında anlamlı değişiklik yok.')+'</td></tr>';
   const fp=(fixed.products||[]).filter(p=>!p.stale),fw=(fwa.products||[]).filter(p=>!p.stale);
   const turkcell=fp.filter(x=>x.provider==='Turkcell Ev İnterneti');
   const rivals=fp.filter(x=>x.provider!=='Turkcell Ev İnterneti');
@@ -166,7 +173,7 @@ function dailyHomeSummaryHtml(ctx){
       (opportunity?esc((opportunity.kktcell?.name||'Turkcell Ev İnterneti')+' ↔ '+(opportunity.competitor?.provider||'Rakip')+' '+(opportunity.competitor?.name||'')+' • Home Value Score farkı '+((opportunity.score_gap>0?'+':'')+(opportunity.score_gap??0))):'Bugün karşılaştırılabilir yeni bir sabit internet sinyali oluşmadı.')+
       (rivalBest?'<br><span class="muted">Rakip en iyi değer: '+esc(rivalBest.provider+' • '+rivalBest.name+' • '+nfmt(rivalBest.mbps_per_100tl,2)+' Mbps/100 TL')+'</span>':'')+
     '</div>'+
-    '<table><thead><tr><th>Tarih</th><th>Sağlayıcı</th><th>Ürün</th><th>Hareket</th></tr></thead><tbody>'+(fixedChangeRows||'<tr><td colspan="4">Son 24 saatte sabit internet tarafında anlamlı değişiklik yok.</td></tr>')+'</tbody></table>'+
+    '<table><thead><tr><th>Tarih</th><th>Sağlayıcı</th><th>Ürün</th><th>Hareket</th></tr></thead><tbody>'+(fixedChangeRows||emptyChanges('fixed','sabit internet'))+'</tbody></table>'+
     '<h2>Superbox / Red Box • Günlük Özet</h2>'+
     '<div class="grid">'+
       '<div class="kpi"><span>Superbox</span><strong>'+esc(superbox.length)+'</strong><small>KKTCELL FWA SKU</small></div>'+
@@ -177,10 +184,20 @@ function dailyHomeSummaryHtml(ctx){
     '<div class="callout yellow"><b>FWA Sinyali</b><br>Superbox ve Red Box mobil tarifelerden ve sabit genişbanttan ayrı rekabet kümesinde izlenir.'+
       (sbCheap&&rbCheap?'<br><span class="muted">Efektif aylık fiyat farkı: '+esc(money(Number(sbCheap.effective_monthly_try)-Number(rbCheap.effective_monthly_try)))+' (Superbox − Red Box)</span>':'')+
     '</div>'+
-    '<table><thead><tr><th>Tarih</th><th>Marka</th><th>Ürün</th><th>Hareket</th></tr></thead><tbody>'+(fwaChangeRows||'<tr><td colspan="4">Son 24 saatte Superbox / Red Box tarafında anlamlı değişiklik yok.</td></tr>')+'</tbody></table>';
+    '<table><thead><tr><th>Tarih</th><th>Marka</th><th>Ürün</th><th>Hareket</th></tr></thead><tbody>'+(fwaChangeRows||emptyChanges('fwa','Superbox / Red Box'))+'</tbody></table>';
+}
+
+function dailyCoverageHtml(coverage){
+  if(!coverage||coverage.state==='complete')return '';
+  const title=coverage.state==='unknown'?'Güncel görünüm henüz doğrulanamadı':'Bazı kaynaklarda güncel kontrol eksik';
+  const notes=coverage.domains.filter(domain=>domain.state!=='complete')
+    .map(domain=>'<li>'+esc(domain.message)+'</li>').join('');
+  return '<aside class="callout yellow daily-coverage" role="note"><h3>'+title+'</h3>'+
+    esc(coverage.message)+'<ul>'+notes+'</ul></aside>';
 }
 
 function bodyHtml(ctx){
+  const coverage=ctx.type==='daily'?dailyCoverage(ctx):null;
   const m=ctx.market||{},b=ctx.benchmark||{},s=ctx.stats||{};
   const scoreTable=(ctx.score_deltas||[]).map(x=>{const d=x.delta==null?'—':(x.delta>0?'+':'')+x.delta;const cls=x.delta==null?'':x.delta>=0?'good':'bad';return '<tr><td><b>'+esc(x.segment)+'</b></td><td>'+esc(x.current==null?'—':x.current+'/100')+'</td><td>'+esc(x.baseline==null?'—':x.baseline+'/100')+'</td><td class="'+cls+'">'+esc(d)+'</td><td>'+esc(x.level||'—')+(x.current==null&&x.rationale?'<br><small>'+esc(x.rationale)+'</small>':'')+'</td><td>'+esc(x.confidence||'—')+'</td></tr>';}).join('');
   const top=(m.top_threats||[]).slice(0,8);
@@ -191,8 +208,8 @@ function bodyHtml(ctx){
   if(ctx.type!=='daily'){
     html+='<div class="pagebreak"></div><h2>Son '+esc(ctx.days)+' Günde Telsim Ne Yaptı?</h2><table class="change-table"><thead><tr><th>Tarih / Önem</th><th>Paket / Hareket</th><th>Önce</th><th>Sonra</th></tr></thead><tbody>'+changes+'</tbody></table>'+evidenceHtml(ctx,ctx.type==='weekly'?4:6);
   }
-  if(ctx.type==='daily'||ctx.type==='weekly')html+=dailyHomeSummaryHtml(ctx);
-  html+='<h2>Kaynak Sağlığı</h2><table class="source-health"><thead><tr><th>Kaynak</th><th>Durum</th><th>HTTP</th><th>Okunan</th><th>Aktif</th><th>Yanıt</th></tr></thead><tbody>'+sourceRows+'</tbody></table>';
+  if(ctx.type==='daily'||ctx.type==='weekly')html+=dailyHomeSummaryHtml(ctx,coverage);
+  html+='<h2>Kaynak Sağlığı</h2>'+dailyCoverageHtml(coverage)+'<table class="source-health"><thead><tr><th>Kaynak</th><th>Durum</th><th>HTTP</th><th>Okunan</th><th>Aktif</th><th>Yanıt</th></tr></thead><tbody>'+sourceRows+'</tbody></table>';
   return html;
 }
 export function renderReportHtml(ctx){

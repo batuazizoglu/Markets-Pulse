@@ -67,9 +67,10 @@ for(const mode of ['smtp','api'])test(mode+': daily delivery uses the new eviden
   const h=harness(mode);
   const result=await h.report.sendReportEmail(h.pool,'daily');
   assert.equal(h.sent.length,1);assert.deepEqual(h.sent[0].recipients,h.scheduled);
-  assert.match(result.subject,/Markets Pulse.*Kaynak kontrolleri eksik/);
+  assert.match(result.subject,/Markets Pulse.*Günlük Yönetici Özeti/);
   assert.equal(h.sent[0].subject,result.subject);
-  assert.match(h.sent[0].text,/Güncel görünüm henüz doğrulanamadı/);
+  assert.match(h.sent[0].text,/PDF raporunda/);
+  assert.doesNotMatch(h.sent[0].text,/Güncel görünüm henüz doğrulanamadı|Kaynak kontrolleri eksik|sonucuna varılamaz/);
   assert.doesNotMatch(h.sent[0].text,/undefined|NaN|Kritik rakip hamlesi yok/);
 });
 

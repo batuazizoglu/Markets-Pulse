@@ -60,6 +60,11 @@ try{
       assert.ok(pages>=1&&pages<=35,name+' unexpected page count: '+pages);
       command('pdftotext',['-layout',path,`${output}/${name}.txt`]);
       const text=await readFile(`${output}/${name}.txt`,'utf8'),pageTexts=text.split('\f').filter(part=>part.trim());
+      if(name==='daily'){
+        const normalized=text.replace(/\s+/g,' ');
+        assert.match(normalized,/Bazı kaynaklarda güncel kontrol eksik/);
+        assert.match(normalized,/Bulgular yalnızca doğrulanan kaynakları kapsıyor/);
+      }
       assert.equal(pageTexts.length,pages,name+' blank pages or extraction mismatch');
       for(let i=0;i<pageTexts.length;i++){
         const body=pageTexts[i].replace(/Markets Pulse by Turkcell/g,'').replace(/Sayfa\s+\d+\s*\/\s*\d+/g,'').trim();
@@ -112,7 +117,8 @@ try{
         assert.ok(metrics.textMinFont>=14,`email ${name} visible text below 14px ${width}`);
         assert.ok(metrics.highlights<=3,`email ${name} has more than three priorities`);
         assert.ok(metrics.adCards<=3&&metrics.images<=3,`email ${name} has more than three ads`);
-        assert.ok(metrics.coverage,`email ${name} missing freshness note`);
+        assert.equal(metrics.coverage,name!=='daily-limited',`email ${name} should only confirm complete checks`);
+        assert.doesNotMatch(metrics.text,/kaynaklarda güncel kontrol eksik|sonucuna varılamaz|kontrol tamamlanamadı|Güncel görünüm henüz doğrulanamadı/i);
         assert.doesNotMatch(metrics.text,/AI sonucu beklenen|Bulut taraması|analiz kuyruğu|Reklam sağlayıcısı|Görsel analiz bağlantısı|PostgreSQL|VERİ YETERSİZ/i,`email ${name} technical clutter`);
         if(name==='daily'){
           assert.ok(metrics.highlights>0,`email ${name} missing priorities`);
