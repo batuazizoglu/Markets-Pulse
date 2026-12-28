@@ -22,6 +22,7 @@ const policyResponse=(url,text,status=200)=>({url:()=>url,status:()=>status,text
 test('only exact public catalogue URLs are allowed and each is requested at most once',()=>{
   assert.deepEqual(input.startUrls,urls.map(url=>({url})));
   assert.equal(input.maxRequestRetries,0);
+  assert.equal(input.proxyRotation,'RECOMMENDED');
   assert.equal(input.maxPagesPerCrawl,6);
   assert.equal(input.maxResultsPerCrawl,6);
   assert.equal(input.linkSelector,'');
@@ -70,7 +71,7 @@ test('navigation hooks permit only the requested document and essential Lifecell
   }
 });
 
-test('check policy over the same connection once per host and fail closed on changes, errors or redirects',async()=>{
+test('check policy once per host and never retry denials, TLS errors, changes or redirects',async()=>{
   const [check]=runInNewContext(input.preNavigationHooks,{URL});
   let calls=0;
   const page={setJavaScriptEnabled(){},setBypassServiceWorker(){},setRequestInterception(){},on(){},
@@ -80,14 +81,72 @@ test('check policy over the same connection once per host and fail closed on cha
   for(const goto of [
     target=>policyResponse(target,'User-agent: *\nDisallow: /'),
     target=>policyResponse(target,policies[0]+'\nUser-agent: *\nDisallow: /faturali'),
+    target=>policyResponse(target,policies[0],403),
     target=>policyResponse(target,policies[0],429),
     target=>policyResponse(target,'<html>login</html>'),
     ()=>policyResponse('https://example.com/robots.txt',policies[0]),
+    ()=>{throw Error('net::ERR_CERT_AUTHORITY_INVALID at https://private.example')},
     ()=>{throw Error('timeout')}
   ]){
     const [prepare]=runInNewContext(input.preNavigationHooks,{URL});
-    await assert.rejects(prepare({request:{url:hub.url},page:{...page,goto}}),/Policy|timeout/);
+    let attempts=0;
+    for(const url of urls.slice(0,5)){
+      await assert.rejects(prepare({request:{url},page:{...page,goto:target=>{attempts++;return goto(target)}}}),
+        /^Error: CATALOG_POLICY_UNAVAILABLE(?:: Policy (?:format|changed))?$/);
+    }
+    assert.equal(attempts,1);
   }
+});
+
+test('a transient policy failure recovers once via a waiting page without losing the other catalogues',async()=>{
+  const [check]=runInNewContext(input.preNavigationHooks,{URL});
+  const warnings=[],attempts=[];
+  const log={warning:message=>warnings.push(message)};
+  const requests=urls.slice(0,5).map(url=>({url}));
+  const preparePage=(request,index)=>check({request,log,page:{
+    setJavaScriptEnabled(){},setBypassServiceWorker(){},setRequestInterception(){},on(){},
+    async goto(target){
+      attempts.push(index);
+      if(!index)throw Object.assign(Error('sensitive browser details'),{name:'TimeoutError'});
+      return policyResponse(target,policies[0]);
+    }
+  }});
+  await Promise.all(requests.slice(0,3).map(preparePage));
+  await Promise.all(requests.slice(3).map(preparePage));
+  assert.deepEqual(attempts,[0,1]);
+  assert.deepEqual(warnings,['CATALOG_POLICY_TIMEOUT']);
+  assert.ok(requests.every(request=>request.noRetry));
+});
+
+test('persistent transport failures stop after two policy checks and do not block the other host',async()=>{
+  const [check]=runInNewContext(input.preNavigationHooks,{URL});
+  let attempts=0;
+  const page={setJavaScriptEnabled(){},setBypassServiceWorker(){},setRequestInterception(){},on(){},
+    goto:target=>{
+      if(target===new URL(detail.url).origin+'/robots.txt')return policyResponse(target,policies[1]);
+      attempts++;
+      throw Error('net::ERR_CONNECTION_TIMED_OUT at https://private.example');
+    }};
+  for(const url of urls.slice(0,5))
+    await assert.rejects(check({request:{url},page}),/^Error: CATALOG_POLICY_TIMEOUT$/);
+  assert.equal(attempts,2);
+  await check({request:{url:detail.url},page});
+});
+
+test('catalogue navigation and rendering failures have distinct sanitized markers',async()=>{
+  const [check]=runInNewContext(input.preNavigationHooks,{URL});
+  const warnings=[],request={url:detail.url},log={warning:message=>warnings.push(message)};
+  let failed;
+  const page={setJavaScriptEnabled(){},setBypassServiceWorker(){},setRequestInterception(){},
+    on(name,callback){if(name==='requestfailed')failed=callback},
+    goto:target=>policyResponse(target,policies[1]),mainFrame:()=>1,url:()=>request.url,
+    waitForFunction(){throw Object.assign(Error('hidden'),{name:'TimeoutError'})}};
+  await check({request,page,log});
+  failed({isNavigationRequest:()=>false});
+  failed({isNavigationRequest:()=>true,frame:()=>1});
+  assert.deepEqual(warnings,['CATALOG_NAVIGATION_FAILED']);
+  await assert.rejects(extract({page,request,response:{statusCode:403}}),/CATALOG_NAVIGATION_FAILED/);
+  await assert.rejects(extract({page,request,response:{statusCode:200}}),/^Error: CATALOG_RENDER_TIMEOUT$/);
 });
 
 async function read(url,html,status=200,final=url){
