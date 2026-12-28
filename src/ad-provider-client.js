@@ -114,6 +114,28 @@ function safeRun(value, ambiguous = false) {
   if (!data || !RUN_ID.test(data.id || '') || !RUN_STATES.has(data.status) || (data.defaultDatasetId != null && !RUN_ID.test(data.defaultDatasetId))) throw failure('PROVIDER_RESPONSE_INVALID',ambiguous ? {ambiguous:true} : {});
   return {id:data.id,status:data.status,defaultDatasetId:data.defaultDatasetId || null,usageTotalUsd:Number.isFinite(data.usageTotalUsd) && data.usageTotalUsd>=0 ? data.usageTotalUsd : null};
 }
+// Public price collection is independent of ad jobs. Only use existing
+// included credits. Never forward the account response or token to the actor.
+export async function catalogCreditAvailable({env,fetcher,ceiling}){
+  const options={env,fetcher,maxBytes:1024*1024};
+  const [user,account]=await Promise.all([apiRequest('/users/me',options),apiRequest('/users/me/limits',options)]);
+  const credits=user.value?.data?.plan?.monthlyUsageCreditsUsd;
+  const {limits,current}=account.value?.data||{};
+  const limit=limits?.maxMonthlyUsageUsd,spent=current?.monthlyUsageUsd;
+  return [credits,limit,spent,ceiling].every(n=>Number.isFinite(n)&&n>=0)&&
+    Math.min(limit,credits)-spent>=ceiling;
+}
+
+export async function startCatalogRun(body,{env,fetcher,ceiling}){
+  const config=configured(env);
+  if(!Number.isFinite(ceiling)||ceiling<0.01||ceiling>Math.min(0.02,config.maxRunUsd))throw failure('PROVIDER_BUDGET_REQUIRED');
+  const params=new URLSearchParams({maxTotalChargeUsd:String(ceiling),timeout:'120',memory:'2048',
+    waitForFinish:'0',restartOnError:'false',forcePermissionLevel:'LIMITED_PERMISSIONS'});
+  const {value}=await apiRequest('/actors/apify~puppeteer-scraper/runs?'+params,
+    {env,fetcher,method:'POST',body,maxBytes:1024*1024});
+  return safeRun(value,true);
+}
+
 async function startAdActor(source,{env,fetcher,maxUsd,onlyTotal}){
   const config = configured(env);
   if (!PAGE_ID.test(String(source?.page_id || ''))) throw failure('PROVIDER_SOURCE_INVALID');

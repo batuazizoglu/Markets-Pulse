@@ -46,11 +46,21 @@ function channel(text){const t=norm(text);if(/ercan|havaalan|airport/.test(t))re
 function benefits(text){const t=norm(text),out=[];const tests=[['social',/sosyal medya|instagram|facebook|whatsapp|tiktok|snapchat/],['video',/youtube|tv\+|video|izle/],['music',/fizy|spotify|müzik|muzik/],['gaming',/oyun|gaming|game/],['roaming',/red passport|roaming|yurt dışı|yurtdışı|23 ülke|23 ulke/],['unlimited_apps',/sınırsız uygulama|sinirsiz uygulama|non-stop|özgür pass|ozgur pass|pass/],['esim',/e[- ]?sim/]];for(const [k,re]of tests)if(re.test(t))out.push(k);return out}
 function tier(d,e){if(['tourist','military','child','senior','premium'].includes(e))return e;d=num(d)||0;if(d<=15)return'entry';if(d<=40)return'core';if(d<=80)return'heavy';return'ultra'}
 function tierSim(a,b){if(a===b)return 1;const x=['entry','core','heavy','ultra'],ia=x.indexOf(a),ib=x.indexOf(b);if(ia<0||ib<0)return 0;const d=Math.abs(ia-ib);return d===1?.65:d===2?.25:0}
-function parseKktAllowances(raw,fallbackCore,fallbackBonus){
-  const text=String(raw||''),items=[];for(const m of text.matchAll(/(\d+(?:[.,]\d+)?)\s*(GB|MB)\b/ig)){let v=Number(String(m[1]).replace(',','.'));if(String(m[2]).toUpperCase()==='MB')v/=1024;items.push({v,idx:m.index||0,end:(m.index||0)+m[0].length})}
-  if(!items.length)return{core:num(fallbackCore)||0,bonus:num(fallbackBonus)||0};let core=null,bonus=0;
-  for(let i=0;i<items.length;i++){const g=items[i],next=items[i+1],tail=norm(text.slice(g.end,next?next.idx:Math.min(text.length,g.end+90)));const isBonus=/sosyal medya|tv\+|uygulama|dijital bonus|hediye|özgür pass|ozgur pass/.test(tail),isCore=/internet|data|yurt içinde geçerli|yurt icinde gecerli/.test(tail);if(isBonus&&!isCore)bonus+=g.v;else if(core==null)core=g.v;else bonus+=g.v}
-  if(core==null){core=num(fallbackCore)??items[0].v;bonus=Math.max(0,items.reduce((s,x)=>s+x.v,0)-core)}return{core,bonus};
+// Titles such as “Turbo 300DK - 10GB” repeat quantities in the benefit list.
+// Only the benefit list is evidence for allowances, regardless of card order.
+export function parseKktAllowances(raw,fallbackCore,fallbackBonus){
+  const text=String(raw||'').replace(/^.*?\sFaturalı\s|^.*?\sFaturasız\s/i,'');
+  const items=[...text.matchAll(/(\d+(?:[.,]\d+)?)\s*(GB|MB)\b/ig)];
+  if(!items.length)return {core:num(fallbackCore)||0,bonus:num(fallbackBonus)||0};
+  let core=0,bonus=0;
+  for(const [index,item] of items.entries()){
+    const amount=Number(item[1].replace(',','.'))/(item[2].toUpperCase()==='MB'?1024:1);
+    const label=norm(text.slice(item.index+item[0].length,items[index+1]?.index));
+    if(/sosyal medya|tv\+|uygulama|dijital bonus|hediye|özgür pass|ozgur pass/.test(label))bonus+=amount;
+    else if(!core)core=amount;
+    else bonus+=amount;
+  }
+  return {core,bonus};
 }
 function validityT(p,billing,name){const v=num(p.validity_days);if(v&&v>0)return v;const n=norm(name);if(billing==='postpaid')return 30;if(/super databol\s*3\b/.test(n))return 90;if(/super databol\s*5\b/.test(n))return 150;if(/super databol (?:xsmall|small|medium|large|digital)|super world (?:xsmall|small|medium|large|digital)|uni[- ]?pack/.test(n))return 30;return null}
 function validityK(p,billing){const v=num(p.validity_days);if(v&&v>0)return v;return billing==='postpaid'?30:null}

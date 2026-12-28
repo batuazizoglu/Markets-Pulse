@@ -1,7 +1,9 @@
-import { ENGINE_VERSION, evaluateComparableProducts } from './comparable-engine.js';
+import {readCloudCatalog} from './catalog-cloud.js';
+import { ENGINE_VERSION, evaluateComparableProducts, parseKktAllowances } from './comparable-engine.js';
+import {withOfficialSourceTransport,transientSourceError} from './official-source-transport.js';
 import * as cheerio from 'cheerio';
 
-const KKTCELL_SOURCES = [
+export const KKTCELL_SOURCES = [
   { slug:'kktcell-faturasiz', type:'prepaid', name:'KKTCELL Faturasız', url:'https://www.kktcell.com/faturasiz' },
   { slug:'kktcell-faturali', type:'postpaid', name:'KKTCELL Faturalı', url:'https://www.kktcell.com/faturali' },
   { slug:'kktcell-gnc', type:'postpaid', name:'KKTCELL GNÇ', url:'https://www.kktcell.com/gnc' },
@@ -10,7 +12,7 @@ const KKTCELL_SOURCES = [
 
 export const BENCHMARK_SEGMENTS = ['Genel','Asker','Öğrenci / Genç','Turist','Premium / Platinum'];
 
-let cache = { at:0, rows:[], sources:[], error:null };
+const officialHosts=new Set(['www.kktcell.com','kktcell.com']);
 const CACHE_MS = 15 * 60 * 1000;
 
 function cleanNumber(v){
@@ -44,90 +46,165 @@ function detectChannel(text){
   return 'Genel';
 }
 
-function extractProductCards(html,source){
-  const $=cheerio.load(html);
-  $('script,style,noscript,svg').remove();
-  const suffix=source.type==='prepaid'?'Faturasız':'Faturalı';
-  const suffixRe=new RegExp(`${suffix}(?=\\s|$)`,'i');
-  const candidates=[];
-  $('a').each((_,el)=>{
-    const raw=normalizeText($(el).text());
-    if(!raw || raw.length<8 || raw.length>1200) return;
-    const m=raw.match(suffixRe);
-    if(!m || m.index==null || m.index<2) return;
-    const after=raw.slice(m.index+m[0].length);
-    if(!/(?:\d+(?:[.,]\d+)?\s*(?:GB|MB|DK|SMS)|\d[\d.]*(?:,\d+)?\s*TL|ÜCRETSİZ)/i.test(after)) return;
-    const name=normalizeText(raw.slice(0,m.index+m[0].length));
-    if(!name || /^(?:Faturalı|Faturasız)(?:\s+4\.5G)?$/i.test(name)) return;
-    if(/^(?:Paketler|Tüm Paketler|Faturalı Hatta Geçiş|Yeni Faturasız Hat Al)/i.test(name)) return;
-    candidates.push({name,raw,href:$(el).attr('href')||null});
-  });
-  const unique=new Map();
-  for(const c of candidates){const key=`${source.type}|${c.name}|${c.raw}`;if(!unique.has(key))unique.set(key,c)}
-  return [...unique.values()];
+// Use the original relative product path as the stable saved match key.
+function productCard(value,link,source){
+  if(typeof value!=='string'||value.length>1200||/[<>\u0000-\u0008\u000e-\u001f]|\d{10}/.test(value)||
+     typeof link!=='string'||link.length>300)return null;
+  const href=link.replace(/^https:\/\/(?:www\.)?kktcell\.com(?=\/)/i,'');
+  const path=href.match(/^\/paketler\/(faturali|faturasiz|gnc|platinum)\/[a-z0-9_-]+$/i);
+  if(!path||source.slug!=='kktcell-'+path[1]||source.type!==(path[1]==='faturasiz'?'prepaid':'postpaid'))return null;
+  const raw=normalizeText(value);
+  const title=raw.match(/^(.{1,160}?)\s+(Faturalı|Faturasız)\s+/i);
+  if(!title||title[2].toLocaleLowerCase('tr-TR')!==(source.type==='prepaid'?'faturasız':'faturalı'))return null;
+  const name=title[0].trim();
+  if(!/(?:\d\s*TL\b|ÜCRETSİZ)/i.test(raw.slice(name.length)))return null;
+  return {name,raw,href};
 }
 
-function parseCatalog(html,source){
-  const cards=extractProductCards(html,source);
-  const rows=[];
-  for(const card of cards){
-    const {name,raw}=card;
-    const allowances=[];
-    for(const m of raw.matchAll(/(\d+(?:[.,]\d+)?)\s*(GB|MB)\b/ig)){
-      let v=cleanNumber(m[1]);
-      if(String(m[2]).toUpperCase()==='MB') v=v==null?null:v/1024;
-      allowances.push({v,idx:m.index||0});
+export function extractProductCards(html,source){
+  const $=cheerio.load(html);
+  $('script,style,noscript,svg,del,s,.old-price').remove();
+  const candidates=[];
+  $('a[href]').each((_,el)=>{
+    const anchor=$(el);
+    if(anchor.find('.pk-card-price.active-price').length)anchor.find('.pk-card-price:not(.active-price)').remove();
+    // Preserve boundaries when adjacent tags have no intervening whitespace.
+    anchor.find('*').before(' ').after(' ');
+    const raw=normalizeText(anchor.text());
+    const card=productCard(raw,anchor.attr('href'),source);
+    if(card)candidates.push(card);
+  });
+  return candidates;
+}
+
+function validity(body){
+  const period=body.match(/TL\s*\/\s*(\d+)?\s*(GÜN|HAFTA|AY)\b/i);
+  if(period){
+    const count=Number(period[1]||1);
+    // 'TL/6 AY' describes a price commitment on monthly postpaid cards.
+    return /AY/i.test(period[2])?30:count*(/HAFTA/i.test(period[2])?7:1);
+  }
+  if(/HAFTALIK/i.test(body))return 7;
+  if(/AYLIK|KONTRATLI ABONELİK/i.test(body))return 30;
+  return null;
+}
+
+export function parseCatalog(html,source){
+  return parseCatalogCards(extractProductCards(html,source),source);
+}
+
+export function parseCatalogCards(cards,source){
+  if(!Array.isArray(cards)||cards.length>250)throw new Error('Invalid KKTCELL card list');
+  const rows=new Map();
+  for(const input of cards){
+    const card=productCard(input?.raw,input?.href,source);
+    if(!card||card.name!==input.name||Object.keys(input).length!==3)throw new Error('Invalid KKTCELL product card');
+    const {name,raw,href}=card;
+    const existing=rows.get(href);
+    if(existing){
+      if(existing.raw_text!==raw)throw new Error('Conflicting KKTCELL product cards');
+      continue;
     }
-    let dataGb=null,bonusGb=0;
-    for(const g of allowances){
-      if(g.v==null)continue;
-      const around=raw.slice(Math.max(0,g.idx-20),Math.min(raw.length,g.idx+100)).toLocaleLowerCase('tr-TR');
-      if(/sosyal medya|tv\+|uygulama|dijital bonus|hediye/.test(around)) bonusGb+=g.v;
-      else if(dataGb==null)dataGb=g.v; else bonusGb+=g.v;
-    }
-    if(dataGb==null&&allowances.length)dataGb=allowances[0].v;
-    let price=null;
-    const pm=raw.match(/(\d[\d.]*(?:,\d+)?)\s*TL\s*\/\s*(?:AY|HAFTA|GÜN|\d+\s*GÜN|\d+\s*AY)/i)||raw.match(/(\d[\d.]*(?:,\d+)?)\s*TL\b/i);
-    if(pm)price=cleanNumber(pm[1]);
-    const minuteMatches=[...raw.matchAll(/(\d[\d.]*)\s*(?:DK|MIN)\b/ig)].map(m=>parseInt(m[1].replace(/\./g,''),10));
-    const mins=minuteMatches.length?minuteMatches[0]:null;
-    const sm=raw.match(/(\d[\d.]*)\s*SMS\b/i);const sms=sm?parseInt(sm[1].replace(/\./g,''),10):null;
-    const daym=raw.match(/TL\s*\/\s*(\d+)\s*GÜN/i)||raw.match(/(\d+)\s*GÜN\b/i);
-    const validityDays=daym?Number(daym[1]):(/TL\s*\/\s*AY|AYLIK ABONELİK|KONTRATLI ABONELİK/i.test(raw)?30:null);
-    const segment=classifySegment(`${name} ${raw}`);
-    const acquisition=detectAcquisition(`${name} ${raw}`);
-    const channel=detectChannel(`${name} ${raw}`);
+    const body=raw.slice(name.length);
+    const prices=[...body.matchAll(/(?:^|\s)(\d+(?:\.\d{3})*(?:,\d{1,2})?)\s*TL\b/ig)];
+    if(prices.length>1||(!prices.length&&!/ÜCRETSİZ/i.test(body)))throw new Error('Invalid KKTCELL product price');
+    const price=cleanNumber(prices[0]?.[1]);
+    if(price!==null&&!Number.isSafeInteger(Math.round(price*100)))throw new Error('Invalid KKTCELL product price');
+    const {core,bonus}=parseKktAllowances(body);
+    const mins=cleanNumber(body.match(/(\d[\d.]*)\s*(?:DK|MIN)\b/i)?.[1]);
+    const sms=cleanNumber(body.match(/(\d[\d.]*)\s*SMS\b/i)?.[1]);
     const lowName=name.toLocaleLowerCase('tr-TR');
     const isAddon=/\bek\b|\b100\s*sms\b|\b1\.000\s*sms\b|\b10\.000\s*sms\b|tek numara|aşım|devir|favorim|türkiye \d+\s*dk|tv\+|dakika faturasız|platinum'a ek|gnç ek|gnc ek/i.test(lowName);
-    const isClosed=/yeni abone alımına kapalı|abone alımına kapalı|sonlanmıştır|sona ermiştir/i.test(raw);
-    const isCore=price!=null&&dataGb!=null&&!isAddon&&!isClosed;
-    rows.push({provider:'KKTCELL',source_slug:source.slug,source_name:source.name,source_url:source.url,type:source.type,name,
-      data_gb:dataGb,bonus_data_gb:bonusGb||0,effective_data_gb:(dataGb||0)+(bonusGb||0),local_tr_minutes:mins,
-      international_minutes:null,sms,validity_days:validityDays,price_try:price,segment,acquisition,channel,is_core:isCore,is_closed:isClosed,raw_text:raw,product_url:card.href});
+    const isClosed=/abone alımına kapalı|sonlanmıştır|sona ermiştir|kullanıma kapalı/.test(raw.toLocaleLowerCase('tr-TR'));
+    rows.set(href,{provider:'KKTCELL',source_slug:source.slug,source_name:source.name,source_url:source.url,type:source.type,name,
+      data_gb:core||null,bonus_data_gb:bonus,effective_data_gb:core+bonus,local_tr_minutes:mins,
+      international_minutes:null,sms,validity_days:validity(body),price_try:price,segment:classifySegment(raw),
+      acquisition:detectAcquisition(raw),channel:detectChannel(raw),is_core:price>0&&core>0&&!isAddon&&!isClosed,
+      is_closed:isClosed,raw_text:raw,product_url:href});
   }
-  const unique=new Map();
-  for(const r of rows){const key=[r.type,r.name,r.data_gb,r.bonus_data_gb,r.price_try,r.validity_days].join('|');if(!unique.has(key))unique.set(key,r)}
-  return [...unique.values()];
+  return [...rows.values()];
 }
 
-export async function getKktcellCatalog(force=false){
-  if(!force&&cache.rows.length&&Date.now()-cache.at<CACHE_MS)return cache;
-  const all=[];const sourceStatus=[];
-  for(const source of KKTCELL_SOURCES){
-    const t0=Date.now();
-    try{
-      const res=await fetch(source.url,{headers:{'user-agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/152 Safari/537.36','accept':'text/html,application/xhtml+xml','accept-language':'tr-TR,tr;q=0.9'},signal:AbortSignal.timeout(30000)});
-      const html=await res.text();if(!res.ok)throw new Error(`HTTP ${res.status}`);
-      const rows=parseCatalog(html,source);all.push(...rows);
-      sourceStatus.push({...source,ok:true,http_status:res.status,response_ms:Date.now()-t0,parsed_count:rows.length,core_count:rows.filter(x=>x.is_core).length});
-    }catch(e){sourceStatus.push({...source,ok:false,response_ms:Date.now()-t0,error:e?.message||String(e),parsed_count:0,core_count:0})}
+// Only use a verified equivalent HTTPS page. Redirects cannot change the
+// catalogue, carry credentials, or send a request to a third party.
+async function readMobilePage(source,dispatcher,url){
+  const signal=AbortSignal.timeout(12000);
+  const primary=new URL(source.url);
+  for(let i=0;i<3;i++){
+    const res=await fetch(url,{headers:{
+      'user-agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/152 Safari/537.36',
+      'accept':'text/html,application/xhtml+xml','accept-language':'tr-TR,tr;q=0.9'
+    },redirect:'manual',signal,dispatcher});
+    if(!res.ok){
+      await res.body?.cancel();
+      if(![301,302,303,307,308].includes(res.status)||!res.headers.get('location'))throw new Error('HTTP '+res.status);
+      const next=new URL(res.headers.get('location'),url);
+      if(next.protocol!=='https:'||!officialHosts.has(next.hostname)||next.port||next.username||next.password||
+         next.pathname.replace(/\/$/,'')!==primary.pathname||next.search)throw new Error('Katalog yönlendirmesi doğrulanamadı');
+      url=next.href;
+      continue;
+    }
+    const html=await res.text();
+    if(html.length>8_000_000)throw new Error('Katalog boyutu doğrulanamadı');
+    return {rows:parseCatalog(html,source),http_status:res.status,meta:{transport:'direct'}};
   }
-  const globalUnique=new Map();
-  for(const r of all){const key=[r.type,r.name,r.data_gb,r.bonus_data_gb,r.price_try,r.validity_days].join('|');if(!globalUnique.has(key))globalUnique.set(key,r)}
-  const rows=[...globalUnique.values()];
-  cache={at:Date.now(),rows,sources:sourceStatus,error:sourceStatus.some(x=>!x.ok)?'One or more KKTCELL sources failed':null};
-  return cache;
+  throw new Error('Katalog yönlendirme sınırı aşıldı');
 }
+
+async function collectMobile(source,backup){
+  const fallback_urls=[source.url.replace('://www.', '://')];
+  try{
+    return await withOfficialSourceTransport({...source,fallback_urls},officialHosts,
+      (dispatcher,url)=>readMobilePage(source,dispatcher,url));
+  }catch(error){
+    const code=transientSourceError(error);
+    if(!code||!backup)throw error;
+    const evidence=await backup(source);
+    if(!evidence)throw error;
+    return {rows:parseCatalog(evidence.html,source),http_status:null,
+      meta:{transport:'apify',direct_error:code,observed_at:evidence.observed_at}};
+  }
+}
+
+// A concurrent warm-up, scheduled capture and user request share one read.
+// On failure cache briefly to avoid hammering the origin, never manufacture
+// scores from a prior or empty catalogue.
+export function createMobileCatalog({backup,now=Date.now}={}){
+  let cache,pending;
+  const baselines=new Map();
+  async function load(){
+    const results=await Promise.all(KKTCELL_SOURCES.map(async source=>{
+      const started=now();
+      try{
+        const {rows,http_status,meta}=await collectMobile(source,backup);
+        const core=rows.filter(x=>x.is_core).length;
+        if(!core)throw new Error('Katalogda geçerli ana tarife bulunamadı');
+        const prior=baselines.get(source.slug);
+        if(prior&&core<prior/2)throw new Error('Ana tarife sayısı yarıdan fazla düştü');
+        baselines.set(source.slug,core);
+        return {rows,status:{...source,...meta,ok:true,http_status,response_ms:now()-started,
+          parsed_count:rows.length,core_count:core}};
+      }catch(error){
+        return {rows:[],status:{...source,ok:false,response_ms:now()-started,
+          error:transientSourceError(error)||error.message,parsed_count:0,core_count:0}};
+      }
+    }));
+    const sources=results.map(x=>x.status);
+    const rows=results.flatMap(x=>x.rows);
+    const error=sources.some(x=>!x.ok)?'One or more KKTCELL sources failed':null;
+    cache={at:now(),rows,sources,error};
+    return cache;
+  }
+  return async function read(force=false){
+    if(pending)return pending;
+    if(!force&&cache&&now()-cache.at<(cache.error?60000:CACHE_MS)&&
+       cache.sources.every(s=>!s.observed_at||now()-Date.parse(s.observed_at)<3600000))return cache;
+    pending=load().finally(()=>{pending=null});
+    return pending;
+  };
+}
+
+export const getKktcellCatalog=createMobileCatalog({backup:readCloudCatalog});
 
 function pctGap(ours,theirs){if(ours==null||theirs==null||Number(theirs)===0)return null;return((Number(ours)-Number(theirs))/Number(theirs))*100}
 function competitivePositionScore(rows,segment){
@@ -232,5 +309,5 @@ function recommend(position,x){
 }
 
 export function warmKktcellCatalog(){
-  getKktcellCatalog(true).then(c=>console.log('[kktcell-catalog]',JSON.stringify({total:c.rows.length,core:c.rows.filter(x=>x.is_core).length,segments:BENCHMARK_SEGMENTS.map(segment=>({segment,count:c.rows.filter(x=>x.is_core&&x.segment===segment).length})),sources:c.sources.map(s=>({slug:s.slug,ok:s.ok,http_status:s.http_status,parsed_count:s.parsed_count,core_count:s.core_count,response_ms:s.response_ms,error:s.error||null}))}))).catch(e=>console.error('[kktcell-catalog]',e?.message||String(e)));
+  getKktcellCatalog(true).then(c=>console.log('[kktcell-catalog]',JSON.stringify({total:c.rows.length,core:c.rows.filter(x=>x.is_core).length,segments:BENCHMARK_SEGMENTS.map(segment=>({segment,count:c.rows.filter(x=>x.is_core&&x.segment===segment).length})),sources:c.sources.map(s=>({slug:s.slug,ok:s.ok,transport:s.transport,observed_at:s.observed_at,http_status:s.http_status,parsed_count:s.parsed_count,core_count:s.core_count,response_ms:s.response_ms,error:s.error||null}))}))).catch(e=>console.error('[kktcell-catalog]',e?.message||String(e)));
 }

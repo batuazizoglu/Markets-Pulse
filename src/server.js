@@ -10,7 +10,8 @@ import {buildCompetitiveTrends} from './competitive-trends.js';
 import {competitiveWindow,loadCompetitiveChanges} from './competitive-changes.js';
 import {dailyComparisonRow} from './daily-comparison.js';
 import {requireOperationalAdmin,requireAdminForRefresh,reportStatusForUser} from './operational-access.js';
-import { getKktcellCatalog, warmKktcellCatalog } from './kktcell-benchmark.js';
+import {configureCatalogCloud} from './catalog-cloud.js';
+import { KKTCELL_SOURCES, getKktcellCatalog, warmKktcellCatalog } from './kktcell-benchmark.js';
 import { currentBenchmark } from './live-benchmark.js';
 import { ENGINE_VERSION } from './comparable-engine.js';
 import { persistBenchmarkHistory, buildBenchmarkHistoryPayload } from './benchmark-history.js';
@@ -82,6 +83,7 @@ async function captureBenchmarkHistory(forceCatalog=false){
     bucket_at:benchmark.history_capture?.bucket_at||null,
     engine_version:benchmark.engine_version,mode:benchmark.mode,
     matches:benchmark.total_matches,secondary_matches:benchmark.secondary_matches.length,
+    catalogs:benchmark.kktcell_sources.map(s=>({slug:s.slug,ok:s.ok,rows:s.parsed_count,core:s.core_count,transport:s.transport,observed_at:s.observed_at})),
     matching:benchmark.matching,
     segments:benchmark.segment_scores.map(s=>({segment:s.segment,score:s.score,level:s.level,matches:s.match_count,reason:s.score==null?s.rationale:null})),
     overall_score:benchmark.overall_score?.score??null,
@@ -301,6 +303,7 @@ app.use((err,req,res,next)=>{console.error(err);res.status(500).json({error:err?
 
 const port=Number(process.env.PORT||3000);
 await initDb();
+if(productionScope())configureCatalogCloud(pool,KKTCELL_SOURCES);
 await bootstrapInitialUsers(pool);
 app.listen(port,()=>console.log(`Markets Pulse / Telsim Watch listening on ${port}`));
 {

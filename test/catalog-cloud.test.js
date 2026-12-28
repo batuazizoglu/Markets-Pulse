@@ -1,0 +1,97 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {catalogEvidence,createCloudReader} from '../src/catalog-cloud.js';
+import {createMobileCatalog,KKTCELL_SOURCES as mobile} from '../src/kktcell-benchmark.js';
+import {detailPage,popularPage} from '../src/local-chrome-pages.js';
+import {startCatalogRun} from '../src/ad-provider-client.js';
+
+const env={AD_CAPTURE_PROVIDER:'apify',APIFY_TOKEN:'fake-test-key',APIFY_DAILY_BUDGET_USD:'1',APIFY_MAX_RUN_USD:'0.3'};
+const timeout=()=>{throw Object.assign(new Error('fetch failed'),{cause:{code:'UND_ERR_CONNECT_TIMEOUT'}})};
+const html=source=>'<a href="/paketler/'+source.slug.slice(8)+'/turbo">Turbo 10 '+(source.type==='prepaid'?'Faturasız':'Faturalı')+' 10 GB INTERNET 999 TL/AY</a>';
+const now=Date.now();
+const observed_at=new Date(now).toISOString();
+const items=[...mobile.map(s=>({url:s.url,html:html(s),observed_at})),{url:popularPage.url,html:'<a>price</a>',observed_at},
+  {url:detailPage.url,variants:[{},{},{},{}],observed_at}];
+function setup({credit=2,spent=0,ambiguous=false}={}){
+  const starts=[],logs=[];
+  let reserved=0,data={};
+  const store={read:async slug=>data[slug],reserve:async()=>++reserved===1?'1':null,
+    save:async (id,pages)=>{data=pages;return true}};
+  async function fetcher(url,options){
+    const u=new URL(url);
+    assert.equal(u.origin,'https://api.apify.com');
+    assert.equal(options.headers.Authorization,'Bearer '+env.APIFY_TOKEN);
+    if(u.pathname==='/v2/users/me')return Response.json({data:{plan:{monthlyUsageCreditsUsd:credit}}});
+    if(u.pathname==='/v2/users/me/limits')return Response.json({data:{current:{monthlyUsageUsd:spent},limits:{maxMonthlyUsageUsd:10}}});
+    if(options.method==='POST'){
+      starts.push({url,body:options.body});
+      if(ambiguous)throw Error(env.APIFY_TOKEN);
+      return Response.json({data:{id:'BatchId',status:'RUNNING'}});
+    }
+    if(u.pathname==='/v2/actor-runs/BatchId')return Response.json({data:{id:'BatchId',status:'SUCCEEDED',usageTotalUsd:0.007,defaultDatasetId:'OutputDataset'}});
+    assert.equal(u.pathname,'/v2/datasets/OutputDataset/items');
+    return Response.json(items,{headers:{'x-apify-pagination-total':'6','x-apify-pagination-offset':'0','x-apify-pagination-count':'6'}});
+  }
+  return {starts,logs,read:createCloudReader({store,mobile,env,fetcher,wait:async()=>{},now:()=>now,log:(...l)=>logs.push(l)})};
+}
+
+test('overlapping startup, mobile and FWA calls share one capped run and reuse its results',async t=>{
+  const {read,starts,logs}=setup();
+  const calls=t.mock.method(globalThis,'fetch',timeout);
+  const catalog=createMobileCatalog({backup:read});
+  const [a,b]=await Promise.all([catalog(),catalog(true)]);
+  assert.equal(a,b);
+  assert.equal(calls.mock.callCount(),8);
+  assert.equal(a.rows.length,4);
+  assert.ok(a.sources.every(x=>x.ok&&x.transport==='apify'&&x.observed_at===observed_at));
+  assert.equal((await read(detailPage)).variants.length,4);
+  assert.equal((await read(popularPage)).html,items[4].html);
+  assert.equal(starts.length,1);
+  assert.equal(new URL(starts[0].url).searchParams.get('maxTotalChargeUsd'),'0.02');
+  assert.equal(JSON.stringify({logs,starts}).includes(env.APIFY_TOKEN),false);
+  assert.equal(await read({...popularPage,url:'https://example.com/'}),null);
+});
+
+test('no credit, over-budget call and uncertain POST never spend extra', async()=>{
+  for(const args of [{credit:0},{spent:1.99},{ambiguous:true}]){
+    const {read,starts,logs}=setup(args);
+    assert.equal(await read(mobile[0]),null);
+    assert.equal(await read(mobile[1]),null);
+    assert.equal(starts.length,args.ambiguous?1:0);
+    assert.ok(!JSON.stringify(logs).includes(env.APIFY_TOKEN));
+  }
+  await assert.rejects(startCatalogRun({},{env,ceiling:0.03}),/BUDGET/);
+});
+
+test('wrong targets, old, partial, duplicated or unsafe cloud evidence cannot be used',()=>{
+  const [x]=items;
+  for(const bad of [[x,x],[{...x,url:'http://www.kktcell.com/faturasiz'}],
+    [{...x,observed_at:new Date(now-3600001).toISOString()}],[{...x,html:'<script>bad</script>'}],
+    [{...x,'#error':true}],[{...items[5],variants:[{}]}]]){
+    assert.deepEqual(catalogEvidence(bad,[...mobile,detailPage],now,now),{});
+  }
+});
+
+test('HTTP denials, invalid redirects, empty responses and invalid certificates do not trigger recovery',async t=>{
+  let backups=0;
+  const read=createMobileCatalog({backup:async()=>{backups++}});
+  const direct=t.mock.method(globalThis,'fetch',()=>new Response('no',{status:403}));
+  for(const response of [()=>new Response('no',{status:429}),()=>new Response('<body></body>'),
+    ()=>new Response(null,{status:302,headers:{Location:'https://bad.example/'}}),
+    ()=>{throw Object.assign(new Error('TLS'),{code:'CERT_HAS_EXPIRED'})}]){
+    assert.ok((await read(true)).sources.every(x=>!x.ok));
+    direct.mock.mockImplementation(response);
+  }
+  assert.ok((await read(true)).sources.every(x=>!x.ok));
+  assert.equal(backups,0);
+});
+
+test('approved alternate host serves official cards and preserves canonical source URL',async t=>{
+  t.mock.method(globalThis,'fetch',url=>{
+    if(url.includes('www.'))return timeout();
+    return new Response(html(mobile.find(s=>s.url.replace('www.','')===url)));
+  });
+  const result=await createMobileCatalog()();
+  assert.ok(result.sources.every(s=>s.ok&&s.transport==='alternate'));
+  assert.deepEqual(result.rows.map(row=>row.source_url),mobile.map(s=>s.url));
+});
