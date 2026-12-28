@@ -1,3 +1,4 @@
+import {readCloudCatalog} from './catalog-cloud.js';
 import puppeteer from 'puppeteer';
 import * as cheerio from 'cheerio';
 import {parseAmount as n, normalizeOffer as offer} from './isp-economics.js';
@@ -19,7 +20,7 @@ const UA='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KH
 
 const LEGACY_SOURCES=[
   {slug:'kktcell-home',provider:'Turkcell Ev İnterneti',name:'Kuzey Kıbrıs Turkcell Ev İnterneti',url:fixedPage.url,catalog_source:'lifecell-digital-home',coverage_note:'Sabit internet paketleri Lifecell Digital ile ortak katalogdan bir kez izlenir.',technology:'Ev İnterneti',ownership_group:'Kuzey Kıbrıs Turkcell',parser:'kktcell'},
-  {...popularPage,provider:'KKTCELL',name:'Kuzey Kıbrıs Turkcell Superbox',coverage_note:'KKTCELL sayfasındaki popüler Superbox paketleri izlenir.',technology:'5G FWA',ownership_group:'Kuzey Kıbrıs Turkcell',parser:'kktcell-superbox'},
+  {...popularPage,fallback_urls:['https://kktcell.com/superbox-nedir'],provider:'KKTCELL',name:'Kuzey Kıbrıs Turkcell Superbox',coverage_note:'KKTCELL sayfasındaki popüler Superbox paketleri izlenir.',technology:'5G FWA',ownership_group:'Kuzey Kıbrıs Turkcell',parser:'kktcell-superbox'},
   {...fixedPage,provider:'Turkcell Ev İnterneti',name:'Lifecell Digital Ev İnterneti',technology:'WDSL / Fiber / Sabit Genişbant',ownership_group:'Lifecell Digital Ltd.',parser:'lifecell-dynamic'},
   {...detailPage,provider:'KKTCELL',name:'Lifecell Superbox 5G Evinde',info_url:infoUrl,
     coverage_note:'Fiyatlar paket detayından alınır. Tanıtım sayfasının erişimi ayrı izlenir.',
@@ -584,8 +585,13 @@ async function readLifecellPage(source,url){
   const page={url,role:info?'info':'pricing',attempt:result.attempt,http_status:result.http_status,ok:false,count:0};
   let evidence=result.evidence;
   if(result.transient){
-    evidence=await localChrome.request({...source,url});
-    if(evidence){page.transport='local-chrome';page.direct_error='NAVIGATION_FAILED'}
+    if(!info&&source.slug===detailPage.slug)evidence=await readCloudCatalog(source);
+    if(evidence){
+      page.transport='apify';page.direct_error='NAVIGATION_FAILED';page.observed_at=evidence.observed_at;
+    }else{
+      evidence=await localChrome.request({...source,url});
+      if(evidence){page.transport='local-chrome';page.direct_error='NAVIGATION_FAILED'}
+    }
   }
   if(!evidence)return {page:{...page,error:result.error},products:[]};
   try{
@@ -725,6 +731,9 @@ export async function fetchSource(source){
       }).catch(async error=>{
         const code=transientSourceError(error);
         if(source.slug!==popularPage.slug||!code)throw error;
+        const cloud=await readCloudCatalog(source);
+        if(cloud)return {ok:true,http_status:null,response_ms:Date.now()-t0,products:parseKktcell(cloud.html,source),
+          meta:{transport:'apify',direct_error:code,observed_at:cloud.observed_at}};
         const evidence=await localChrome.request(source);
         if(!evidence)throw error;
         return {ok:true,http_status:null,response_ms:Date.now()-t0,products:parsePopularCards(source,evidence.cards),
@@ -733,9 +742,9 @@ export async function fetchSource(source){
     }
     result.meta={...result.meta,parser_version:PARSER_VERSION,source_revision:source.revision||1};
     result.products=(result.products||[]).filter(p=>validSourceProduct(source,p)).map(p=>({...p,product_url:new URL(p.product_url||source.url,source.url).href,company_ids:source.company_ids,market_segment:source.market_segment||p.market_segment||'residential'}));
-    if(result.ok&&result.meta.transport==='local-chrome'&&[detailPage.slug,popularPage.slug].includes(source.slug)&&
+    if(result.ok&&['apify','local-chrome'].includes(result.meta.transport)&&[detailPage.slug,popularPage.slug].includes(source.slug)&&
       new Set(result.products.filter(p=>/^Superbox 5G Evinde$/i.test(p.name)).map(p=>p.speed_down_mbps)).size<4){
-      return {...result,ok:false,products:[],status:'parse_error',error:'Yerel Superbox hız listesi eksik'};
+      return {...result,ok:false,products:[],status:'parse_error',error:'Yedek Superbox hız listesi eksik'};
     }
     if(result.ok&&!result.products.length&&!verifiedEmpty(source,result)){
       return {...result,ok:false,status:source.parser==='services'?'discovery':'parse_error',
@@ -803,6 +812,30 @@ async function cleanupHomeInternetMigrationNoise(pool){
 const evindeTiers=rows=>rows.filter(p=>/^Superbox 5G Evinde$/i.test(p.name)).map(p=>
   [p.speed_down_mbps,p.duration_months,p.bonus_months||0,p.price_monthly_try]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
 
+// Keep both sites' checks, product keys and change histories intact. Only a
+// one-to-one match on the published terms represents the same retail offer.
+function uniqueSuperboxOffers(rows){
+  const pairs=new Map(),omit=new Set();
+  for(const p of rows){
+    if((p.source_slug!==popularPage.slug&&p.source_slug!==detailPage.slug)||
+      p.provider!=='KKTCELL'||p.product_family!=='fwa'||p.brand!=='Superbox'||
+      !/^Superbox 5G Evinde$/i.test(p.name)||p.technology!=='5G FWA'||
+      !(p.speed_down_mbps>0&&p.duration_months>0&&p.price_monthly_try>0))continue;
+    const key=JSON.stringify([p.market_segment,...TRACK_FIELDS.map(([field])=>p[field])]);
+    if(!pairs.has(key))pairs.set(key,[]);
+    pairs.get(key).push(p);
+  }
+  for(const pair of pairs.values()){
+    if(pair.length!==2||pair[0].source_slug===pair[1].source_slug)continue;
+    const [hub,detail]=pair[0].source_slug===popularPage.slug?pair:[pair[1],pair[0]];
+    // Prefer a live observation, then the KKTCELL link with the price ID.
+    // When both are retained, show the more recent verification as stale.
+    const useDetail=hub.stale&&(!detail.stale||new Date(detail.verified_at)>new Date(hub.verified_at));
+    omit.add(useDetail?hub:detail);
+  }
+  return rows.filter(p=>!omit.has(p));
+}
+
 // Compare independent observations from this run only. A missing source
 // stays failed. Never impute its prices from the other operator's page.
 function compareSuperbox(pair){
@@ -867,7 +900,7 @@ export async function scanHomeInternet(pool,{sources=HOME_INTERNET_SOURCES,fetch
     }
     const completed=await Promise.allSettled(Array.from({length:3},worker));
     const failure=completed.find(x=>x.status==='rejected');if(failure)throw failure.reason;
-    const scanProducts=results.flatMap(x=>x.products||[]);
+    const scanProducts=uniqueSuperboxOffers(results.filter(x=>x.ok).flatMap(x=>x.products||[]));
     console.log('[home-internet-summary]',JSON.stringify({
       total:scanProducts.length,companies:ISP_COMPANIES.length,sources:results.length,shared_sources:sources.filter(s=>s.catalog_source).length,archived_sources:sources.filter(s=>s.retired).length,healthy_sources:results.filter(x=>x.ok).length,
       priced:scanProducts.filter(x=>x.effective_monthly_try>0).length,brands:new Set(scanProducts.map(x=>x.provider)).size,
@@ -938,7 +971,7 @@ export async function loadHomeInternetChanges(pool,{start,end=new Date(),limit,o
 
 export function marketPayload(scans,changes,lastGood=[],{days=30,now=new Date()}={}){
   const bounds=competitiveWindow(days,now);
-  const products=[],sources=[],campaigns=[];
+  const observations=[],sources=[],campaigns=[];
   const asOf=Date.parse(bounds.window_end);
   const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Famagusta'}).format(asOf);
   const bySource=rows=>new Map(rows.filter(r=>r.captured_at!=null&&+new Date(r.captured_at)<=asOf).map(r=>[r.source_slug,r]));
@@ -961,7 +994,7 @@ export function marketPayload(scans,changes,lastGood=[],{days=30,now=new Date()}
       availability:c.expires_at&&c.expires_at<today?'expired':c.availability,
       stale:!!stale,verified_at:snapshot.captured_at})));
     const company_ids=[...new Set([...(source.company_ids||[]),...HOME_INTERNET_SOURCES.filter(s=>s.catalog_source===source.slug).flatMap(s=>s.company_ids||[])])];
-    products.push(...payload.map(x=>({...x,company_ids,market_segment:source.market_segment||x.market_segment||'residential',
+    observations.push(...payload.map(x=>({...x,company_ids,market_segment:source.market_segment||x.market_segment||'residential',
       stale:!!stale,verified_at:snapshot.captured_at,market_score:scoreOffer({...x,stale})})));
     sources.push({...source,stale,captured_at:row?.captured_at||null,
       last_success_at:snapshot?.captured_at||null,status:row?.status||'pending',
@@ -976,7 +1009,8 @@ export function marketPayload(scans,changes,lastGood=[],{days=30,now=new Date()}
       last_success_at:canonical?.last_success_at||null,error:canonical?.error||null,meta:{catalog_source:source.catalog_source}});
   }
   sources.sort((a,b)=>HOME_INTERNET_SOURCES.findIndex(s=>s.slug===a.slug)-HOME_INTERNET_SOURCES.findIndex(s=>s.slug===b.slug));
-  const companies=companyCoverage(sources,products);
+  const companies=companyCoverage(sources,observations);
+  const products=uniqueSuperboxOffers(observations);
   const priced=products.filter(x=>!x.stale&&x.market_segment!=='business'&&x.effective_monthly_try>0);
   const speedBased=priced.filter(x=>x.speed_down_mbps>0);
   const activeSources=sources.filter(isMonitoredHomeSource);
@@ -997,8 +1031,8 @@ export function marketPayload(scans,changes,lastGood=[],{days=30,now=new Date()}
     }
   }
   opportunities.sort((a,b)=>a.score_gap-b.score_gap);
-  const superbox=fwaProducts.filter(x=>x.brand==='Superbox').sort((a,b)=>(a.effective_monthly_try||Infinity)-(b.effective_monthly_try||Infinity));
-  const redbox=fwaProducts.filter(x=>x.brand==='Red Box').sort((a,b)=>(a.effective_monthly_try||Infinity)-(b.effective_monthly_try||Infinity));
+  const superbox=fwaProducts.filter(x=>!x.stale&&x.brand==='Superbox').sort((a,b)=>(a.effective_monthly_try||Infinity)-(b.effective_monthly_try||Infinity));
+  const redbox=fwaProducts.filter(x=>!x.stale&&x.brand==='Red Box').sort((a,b)=>(a.effective_monthly_try||Infinity)-(b.effective_monthly_try||Infinity));
   const fwa_comparison={superbox,redbox,superbox_count:superbox.length,redbox_count:redbox.length};
   return {
     generated_at:bounds.window_end,days:bounds.window_days,...bounds,
