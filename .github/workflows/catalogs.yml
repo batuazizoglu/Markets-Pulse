@@ -1,0 +1,20 @@
+name: Official catalog connectivity
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/catalogs.yml"
+      - "src/kktcell-benchmark.js"
+      - "src/home-internet.js"
+permissions: {}
+jobs:
+  sources:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check official catalog availability from an independent network
+        run: |
+          for page in faturali faturasiz gnc platinum superbox-nedir; do
+            curl -fsS --max-time 12 "https://www.kktcell.com/$page" -o "$page.html" -w "$page %{http_code} %{size_download}\n" || continue
+            grep -cE 'class="(pk-pack-title|c-h-pack-title)"' "$page.html" || true
+          done
+          curl -sS --max-time 12 -o /dev/null -w "Lifecell %{http_code}\n" https://www.lifecelldigital.com/paketler/superbox-5g-evinde || true
