@@ -13,15 +13,18 @@ async function beforeNavigation({page,request}){
   if(!dynamic&&!/^https:\/\/www\.kktcell\.com\/(?:faturali|faturasiz|gnc|platinum|superbox-nedir)$/.test(request.url))
     throw new Error('Unapproved catalogue');
   request.noRetry=true;
-  await page.setJavaScriptEnabled(dynamic);
+  const origin=dynamic?'https://www.lifecelldigital.com':'https://www.kktcell.com';
+  const policyUrl=origin+'/robots.txt';
+  let destination=policyUrl;
+  await page.setJavaScriptEnabled(false);
   await page.setBypassServiceWorker(true);
   await page.setRequestInterception(true);
   page.on('request',req=>{
     if(req.isInterceptResolutionHandled())return;
     let permit=false;
     if(req.isNavigationRequest()){
-      permit=req.frame()===page.mainFrame()&&req.method()==='GET'&&req.url()===request.url&&!req.redirectChain().length;
-    }else if(dynamic&&['script','xhr','fetch','preflight'].includes(req.resourceType())){
+      permit=req.frame()===page.mainFrame()&&req.method()==='GET'&&req.url()===destination&&!req.redirectChain().length;
+    }else if(dynamic&&destination===request.url&&['script','xhr','fetch','preflight'].includes(req.resourceType())){
       try{
         const u=new URL(req.url());
         permit=u.protocol==='https:'&&!u.username&&!u.password&&!u.port&&
@@ -30,6 +33,36 @@ async function beforeNavigation({page,request}){
     }
     (permit?req.continue():req.abort()).catch(()=>{});
   });
+  // Crawlee's built-in check fetches robots on a separate, direct route.
+  // Check over the same browser transport as the catalogue instead. Only
+  // the two reviewed wildcard policies are supported. Fail closed on change.
+  async function checkPolicy(){
+    const res=await page.goto(policyUrl,{waitUntil:'domcontentloaded',timeout:8500});
+    if(res?.status()!==200||res.url()!==policyUrl)throw Error('Policy unavailable');
+    const body=await res.text();
+    if(!body||body.length>32768)throw Error('Policy unavailable');
+    const rules=[];
+    let active=false,groups=0;
+    for(const raw of body.split(/\r?\n/)){
+      const line=raw.split('#')[0].trim();
+      if(!line)continue;
+      const parts=line.match(/^([\w-]+)\s*:\s*(.*)$/);
+      if(!parts)throw Error('Policy format');
+      const [,key,value]=parts;
+      if(key.toLowerCase()==='user-agent'){
+        active=value==='*';
+        if(active)groups++;
+      }else if(active&&key.toLowerCase()!=='sitemap')rules.push(key.toLowerCase()+':'+value);
+    }
+    const approved=dynamic?['allow:/','disallow:/admin','disallow:/nimbus-api','disallow:/api']:
+      ['allow:/','disallow:/hesabim/','disallow:/Account/'];
+    if(groups!==1||JSON.stringify(rules)!==JSON.stringify(approved))throw Error('Policy changed');
+  }
+  const policies=beforeNavigation.policies??=new Map();
+  if(!policies.has(origin))policies.set(origin,checkPolicy());
+  await policies.get(origin);
+  destination=request.url;
+  if(dynamic)await page.setJavaScriptEnabled(true);
 }
 
 async function pageFunction({page,request,response}){
@@ -40,7 +73,7 @@ async function pageFunction({page,request,response}){
   if(url==='https://www.lifecelldigital.com/paketler/superbox-5g-evinde'){
     await page.waitForFunction(()=>[...document.querySelectorAll('.package-card,[data-package-card],.package-row,.tariff-card,.home-internet-card')]
       .filter(el=>/\d\s*Mbps/i.test(el.innerText)&&/\d\s*TL/i.test(el.innerText)&&/\d\s*Ay/i.test(el.innerText)).length>=4,
-      {timeout:20000});
+      {timeout:12000});
     const variants=await page.evaluate(()=>{
       const clean=el=>(el?.innerText||'').replace(/\s+/g,' ').trim();
       const selector='.package-card,[data-package-card],.package-row,.tariff-card,.home-internet-card';
@@ -123,10 +156,11 @@ export function catalogActorInput(urls){
     new Set(urls).size!==urls.length||[...urls].some(url=>!allowed.has(url)))throw new Error('Invalid catalogue URLs');
   return {
     startUrls:urls.map(url=>({url})),linkSelector:'',clickableElementsSelector:'',
-    maxPagesPerCrawl:urls.length,maxResultsPerCrawl:urls.length,maxRequestRetries:0,maxConcurrency:2,
-    maxScrollHeightPixels:0,waitUntil:['domcontentloaded'],pageLoadTimeoutSecs:30,pageFunctionTimeoutSecs:30,
+    maxPagesPerCrawl:urls.length,maxResultsPerCrawl:urls.length,maxRequestRetries:0,maxConcurrency:3,
+    maxScrollHeightPixels:0,waitUntil:['domcontentloaded'],pageLoadTimeoutSecs:13,pageFunctionTimeoutSecs:18,
     downloadMedia:false,downloadCss:false,ignoreSslErrors:false,ignoreCorsAndCsp:false,
-    respectRobotsTxtFile:true,debugLog:false,browserLog:false,
+    respectRobotsTxtFile:false,debugLog:false,browserLog:false,
+    proxyRotation:'UNTIL_FAILURE',
     proxyConfiguration:{useApifyProxy:true,apifyProxyGroups:['RESIDENTIAL'],apifyProxyCountry:'TR'},
     preNavigationHooks:'['+beforeNavigation.toString()+']',pageFunction:pageFunction.toString()
   };

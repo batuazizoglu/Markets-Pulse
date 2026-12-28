@@ -13,6 +13,11 @@ const input=catalogActorInput(urls);
 // Execute the actual serialized functions, with no imported bindings.
 const [prepare]=runInNewContext(input.preNavigationHooks,{URL});
 const extract=runInNewContext('('+input.pageFunction+')');
+const policies=[
+  'User-agent: *\r\nAllow: /\r\nDisallow: /hesabim/\r\nDisallow: /Account/\r\nUser-agent: Googlebot\r\nAllow: /',
+  'User-agent: *\nAllow: /\n# comment\nDisallow: /admin\nDisallow: /nimbus-api\nDisallow: /api\nSitemap: https://www.lifecelldigital.com/sitemap.xml'
+];
+const policyResponse=(url,text,status=200)=>({url:()=>url,status:()=>status,text:()=>text});
 
 test('only exact public catalogue URLs are allowed and each is requested at most once',()=>{
   assert.deepEqual(input.startUrls,urls.map(url=>({url})));
@@ -37,6 +42,12 @@ test('navigation hooks permit only the requested document and essential Lifecell
     let intercept,js;
     const request={url};
     const page={setJavaScriptEnabled:v=>{js=v},setBypassServiceWorker(){},setRequestInterception(){},
+      goto:(target,options)=>{
+        assert.equal(target,new URL(url).origin+'/robots.txt');
+        assert.ok(options.timeout<=9000);
+        assert.equal(js,false);
+        return policyResponse(target,policies[Number(url===detail.url)]);
+      },
       mainFrame:()=>1,on:(event,fn)=>{if(event==='request')intercept=fn}};
     await prepare({request,page});
     assert.equal(js,url===detail.url);
@@ -56,6 +67,26 @@ test('navigation hooks permit only the requested document and essential Lifecell
     assert.equal(permits('https://www.lifecelldigital.com/banner.png','image'),false);
     assert.equal(permits('https://www.lifecelldigital.com.bad.example/a','xhr'),false);
     assert.equal(permits('http://www.lifecelldigital.com/app.js','script'),false);
+  }
+});
+
+test('check policy over the same connection once per host and fail closed on changes, errors or redirects',async()=>{
+  const [check]=runInNewContext(input.preNavigationHooks,{URL});
+  let calls=0;
+  const page={setJavaScriptEnabled(){},setBypassServiceWorker(){},setRequestInterception(){},on(){},
+    goto:target=>{calls++;return policyResponse(target,policies[0])}};
+  await Promise.all(urls.slice(0,5).map(url=>check({request:{url},page})));
+  assert.equal(calls,1);
+  for(const goto of [
+    target=>policyResponse(target,'User-agent: *\nDisallow: /'),
+    target=>policyResponse(target,policies[0]+'\nUser-agent: *\nDisallow: /faturali'),
+    target=>policyResponse(target,policies[0],429),
+    target=>policyResponse(target,'<html>login</html>'),
+    ()=>policyResponse('https://example.com/robots.txt',policies[0]),
+    ()=>{throw Error('timeout')}
+  ]){
+    const [prepare]=runInNewContext(input.preNavigationHooks,{URL});
+    await assert.rejects(prepare({request:{url:hub.url},page:{...page,goto}}),/Policy|timeout/);
   }
 });
 

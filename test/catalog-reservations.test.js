@@ -75,6 +75,55 @@ test('the 25-hour Famagusta day allows 24 attempts total, including failed runs'
   assert.equal(await store.reserve(),null);
   const {rows} = await db.query("SELECT sum(reserved_usd) AS total FROM catalog_reservations WHERE local_day = DATE '2026-10-25'");
   assert.equal(Number(rows[0].total),0.48);
+  setTime(midnight+23*3600000);
+  assert.equal(await store.reserve({retryHour:'2026-10-25T20'}),null);
   setTime(midnight+25*3600000);
   assert.ok(await store.reserve());
+});
+
+test('one targeted UTC retry only for an unsuccessful original, billed against the same daily budget', async t => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  await db.query("SET TIME ZONE 'America/New_York'");
+  const {store,setTime} = controlled(db);
+  const retry = {retryHour:'2026-12-28T01'};
+  setTime('2026-12-28T01:10:00Z');
+  assert.equal(await store.reserve(retry),null);
+  const first = await store.reserve();
+  assert.ok(first);
+  for (const retryHour of ['2026-12-28T03','2026-12-28T01:00Z','',true,null]) {
+    assert.equal(await store.reserve({retryHour}),null);
+  }
+  const results = await Promise.all([store.reserve(retry),store.reserve(retry)]);
+  assert.equal(results.filter(Boolean).length,1);
+  const id = results.find(Boolean);
+  assert.notEqual(id,first);
+  const pages = {example:{observed_at:'2026-12-28T01:12:00Z',html:'second'}};
+  assert.equal(await store.save(first,pages),false);
+  assert.equal(await store.save(id,pages),true);
+  assert.deepEqual(await store.read('example'),pages.example);
+  assert.equal(await store.reserve(retry),null);
+  assert.equal(await store.reserve(),null);
+  const {rows} = await db.query('SELECT sum(reserved_usd) AS cost FROM catalog_reservations');
+  assert.equal(Number(rows[0].cost),0.04);
+  setTime('2026-12-28T02:05:00Z');
+  assert.equal(await store.read('example'),null);
+  assert.ok(await store.reserve());
+  assert.equal(await store.reserve({retryHour:'2026-12-28T02'}),null);
+  // Midnight in Famagusta opens the next local day's retry allowance.
+  setTime('2026-12-28T22:15:00Z');
+  assert.ok(await store.reserve());
+  assert.ok(await store.reserve({retryHour:'2026-12-28T22'}));
+});
+
+test('a successful primary reservation never permits a retry', async t => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  const {store,setTime} = controlled(db);
+  setTime('2026-12-28T01:10:00Z');
+  const original = await store.reserve();
+  const page = {observed_at:'2026-12-28T01:09:59Z',html:'success'};
+  assert.ok(await store.save(original,{example:page}));
+  assert.equal(await store.reserve({retryHour:'2026-12-28T01'}),null);
+  assert.deepEqual(await store.read('example'),page);
 });
