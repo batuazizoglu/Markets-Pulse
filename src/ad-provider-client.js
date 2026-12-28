@@ -87,7 +87,7 @@ async function deadline(operation, ms = 20000) {
   try {return await Promise.race([operation(controller.signal),timeout]);}
   finally {clearTimeout(timer);controller.abort();}
 }
-async function apiRequest(path, {env,fetcher=fetch,method='GET',body,maxBytes=8*1024*1024} = {}) {
+async function apiRequest(path, {env,fetcher=fetch,method='GET',body,maxBytes=8*1024*1024,asText=false} = {}) {
   const config = configured(env);
   try {
     return await deadline(async signal => {
@@ -97,6 +97,7 @@ async function apiRequest(path, {env,fetcher=fetch,method='GET',body,maxBytes=8*
         throw httpFailure(response.status,response.headers,'PROVIDER',method==='POST' && (response.status>=500 || response.status===408 || (response.status>=300 && response.status<400)));
       }
       const bytes = await limitedBody(response,maxBytes,signal);
+      if(asText)return {value:bytes.toString('utf8')};
       let value;
       try {value=JSON.parse(bytes.toString('utf8'));} catch {throw failure('PROVIDER_RESPONSE_INVALID');}
       return {value,headers:response.headers};
@@ -134,6 +135,29 @@ export async function startCatalogRun(body,{env,fetcher,ceiling}){
   const {value}=await apiRequest('/actors/apify~puppeteer-scraper/runs?'+params,
     {env,fetcher,method:'POST',body,maxBytes:1024*1024});
   return safeRun(value,true);
+}
+
+// Keep raw actor logs, page content, request IDs and proxy details out of
+// application logs. These fixed categories are only for a missed catalogue.
+export async function catalogRunSignals(id,{env,fetcher}){
+  if(!RUN_ID.test(id||''))throw failure('PROVIDER_ID_INVALID');
+  const {value}=await apiRequest('/logs/'+id+'?tail=32768',{env,fetcher,asText:true,maxBytes:256*1024});
+  const checks={
+    policy_unavailable:/Policy unavailable|Failed to fetch robots|beforeNavigation.*timeout/i,
+    policy_changed:/Policy (?:format|changed)/,
+    timeout:/timed out|timeout|ERR_TIMED_OUT/i,
+    proxy_failure:/ERR_(?:TUNNEL|PROXY)|proxy (?:auth|error|connection|failure)|407 Proxy/i,
+    tls_failure:/ERR_(?:CERT|SSL)|TLS handshake/i,
+    refused:/\b(?:403 Forbidden|429 Too Many Requests)\b|blocked by robots/i,
+    unexpected_response:/Unverified catalogue response|Catalogue URL changed/i,
+    mobile_markup:/catalogue cards|catalogue card|Oversized catalogue/i,
+    superbox_markup:/Superbox (?:link|card|tier|field)/i,
+    hook_error:/TypeError|SyntaxError|ReferenceError|is not a function/i,
+    page_error:/Protocol error|Target closed|Page crashed/i,
+    budget:/maximum total charge|budget exceeded|charge limit/i,
+    crawl_started:/Starting the crawler|PuppeteerCrawler:.*Starting/i
+  };
+  return Object.keys(checks).filter(key=>checks[key].test(value));
 }
 
 async function startAdActor(source,{env,fetcher,maxUsd,onlyTotal}){

@@ -12,10 +12,10 @@ const now=Date.now();
 const observed_at=new Date(now).toISOString();
 const items=[...mobile.map(s=>({url:s.url,html:html(s),observed_at})),{url:popularPage.url,html:'<a>price</a>',observed_at},
   {url:detailPage.url,variants:[{},{},{},{}],observed_at}];
-function setup({credit=2,spent=0,ambiguous=false}={}){
-  const starts=[],logs=[];
+function setup({credit=2,spent=0,ambiguous=false,retryHour,status='SUCCEEDED',dataset=items}={}){
+  const starts=[],logs=[],reservations=[];
   let reserved=0,data={};
-  const store={read:async slug=>data[slug],reserve:async()=>++reserved===1?'1':null,
+  const store={read:async slug=>data[slug],reserve:async args=>{reservations.push(args);return ++reserved===1?'1':null},
     save:async (id,pages)=>{data=pages;return true}};
   async function fetcher(url,options){
     const u=new URL(url);
@@ -28,12 +28,27 @@ function setup({credit=2,spent=0,ambiguous=false}={}){
       if(ambiguous)throw Error(env.APIFY_TOKEN);
       return Response.json({data:{id:'BatchId',status:'RUNNING'}});
     }
-    if(u.pathname==='/v2/actor-runs/BatchId')return Response.json({data:{id:'BatchId',status:'SUCCEEDED',usageTotalUsd:0.007,defaultDatasetId:'OutputDataset'}});
+    if(u.pathname==='/v2/actor-runs/BatchId')return Response.json({data:{id:'BatchId',status,usageTotalUsd:0.007,defaultDatasetId:'OutputDataset'}});
+    if(u.pathname==='/v2/logs/BatchId')return new Response('Navigation timeout '+env.APIFY_TOKEN+' other private text');
     assert.equal(u.pathname,'/v2/datasets/OutputDataset/items');
-    return Response.json(items,{headers:{'x-apify-pagination-total':'6','x-apify-pagination-offset':'0','x-apify-pagination-count':'6'}});
+    return Response.json(dataset,{headers:{'x-apify-pagination-total':String(dataset.length),'x-apify-pagination-offset':'0','x-apify-pagination-count':String(dataset.length)}});
   }
-  return {starts,logs,read:createCloudReader({store,mobile,env,fetcher,wait:async()=>{},now:()=>now,log:(...l)=>logs.push(l)})};
+  return {starts,logs,reservations,read:createCloudReader({store,mobile,env:{...env,MP_CATALOG_RETRY_HOUR:retryHour},fetcher,wait:async()=>{},now:()=>now,log:(...l)=>logs.push(l)})};
 }
+
+test('operator retry is time-bound, incomplete pages remain unhealthy and provider logs stay private',async()=>{
+  const retryHour=observed_at.slice(0,13);
+  const {read,reservations,logs,starts}=setup({retryHour,status:'TIMED-OUT',dataset:[items[0],{...items[1],'#error':true}]});
+  assert.equal((await read(mobile[0])).html,items[0].html);
+  assert.equal(await read(mobile[1]),null);
+  assert.deepEqual(reservations[0],{retryHour});
+  assert.equal(starts.length,1);
+  assert.match(JSON.stringify(logs),/timeout/);
+  assert.doesNotMatch(JSON.stringify(logs),/private|fake-test-key/);
+  const next=setup({retryHour:'2000-01-01T01'});
+  await next.read(mobile[0]);
+  assert.deepEqual(next.reservations,[undefined]);
+});
 
 test('overlapping startup, mobile and FWA calls share one capped run and reuse its results',async t=>{
   const {read,starts,logs}=setup();
