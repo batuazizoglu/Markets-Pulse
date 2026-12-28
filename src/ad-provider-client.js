@@ -137,13 +137,61 @@ export async function startCatalogRun(body,{env,fetcher,ceiling}){
   return safeRun(value,true);
 }
 
+// A lost acknowledgement must never trigger a second paid start. Only attach
+// an unambiguous run with this reservation's time, targets and exact actor code.
+export async function findCatalogRun(body,startedAt,{env,fetcher}){
+  if(!Number.isFinite(startedAt))throw failure('PROVIDER_SOURCE_INVALID');
+  const start=startedAt-5000,end=startedAt+120000;
+  const query=new URLSearchParams({offset:'0',limit:'2',startedAfter:new Date(start).toISOString(),startedBefore:new Date(end).toISOString()});
+  const options={env,fetcher,maxBytes:1024*1024};
+  const {value}=await apiRequest('/actors/apify~puppeteer-scraper/runs?'+query,options);
+  const data=value?.data;
+  if(!Array.isArray(data?.items)||data.count!==data.items.length||data.offset!==0||
+    data.total!==1||data.items.length!==1)return null;
+  const item=data.items[0],at=Date.parse(item?.startedAt);
+  if(!Number.isFinite(at)||at<start||at>end||!RUN_ID.test(item.defaultKeyValueStoreId||''))return null;
+  const run=safeRun({data:item});
+  const {value:input}=await apiRequest('/key-value-stores/'+item.defaultKeyValueStoreId+'/records/INPUT',options);
+  if(input?.pageFunction!==body.pageFunction||input.preNavigationHooks!==body.preNavigationHooks||
+     input.proxyConfiguration?.apifyProxyCountry!=='TR'||input.ignoreSslErrors!==false||
+     !Array.isArray(input.startUrls)||input.startUrls.length!==body.startUrls.length||
+     !input.startUrls.every((entry,i)=>entry?.url===body.startUrls[i].url))return null;
+  return run.id;
+}
+
+// Six URLs fit in one unfiltered response. Request a seventh row to detect
+// overflow. Missing pagination requires independent dataset identity + count.
+// Conflicting headers are never overridden. Ad pagination stays unchanged.
+export async function getCatalogItems(id,{env,fetcher,expected}){
+  if(!RUN_ID.test(id||'')||!Number.isInteger(expected)||expected<1||expected>6)throw failure('PROVIDER_ID_INVALID');
+  const path='/datasets/'+id;
+  const query=new URLSearchParams({format:'json',offset:'0',limit:String(expected+1),clean:'false'});
+  const {value,headers}=await apiRequest(path+'/items?'+query,{env,fetcher});
+  const invalid=reason=>{throw failure('PROVIDER_RESPONSE_INVALID',{reason})};
+  if(!Array.isArray(value)||value.length>expected)invalid('shape');
+  let missing=false;
+  for(const [key,n] of [['offset',0],['count',value.length],['total',value.length]]){
+    const raw=headers.get('x-apify-pagination-'+key);
+    if(raw===null){missing=true;continue}
+    if(!/^\d+$/.test(raw)||Number(raw)!==n)invalid('pagination_'+key);
+  }
+  if(missing){
+    const {value:meta}=await apiRequest(path,{env,fetcher,maxBytes:1024*1024});
+    if(meta?.data?.id!==id||meta.data.itemCount!==value.length)invalid('metadata');
+  }
+  return value;
+}
+
 // Keep raw actor logs, page content, request IDs and proxy details out of
 // application logs. These fixed categories are only for a missed catalogue.
 export async function catalogRunSignals(id,{env,fetcher}){
   if(!RUN_ID.test(id||''))throw failure('PROVIDER_ID_INVALID');
   const {value}=await apiRequest('/logs/'+id+'?tail=32768',{env,fetcher,asText:true,maxBytes:256*1024});
   const checks={
-    policy_unavailable:/Policy unavailable|Failed to fetch robots|beforeNavigation.*timeout/i,
+    policy_timeout:/CATALOG_POLICY_TIMEOUT/,
+    navigation_failed:/CATALOG_NAVIGATION_FAILED/,
+    render_timeout:/CATALOG_RENDER_TIMEOUT/,
+    policy_unavailable:/CATALOG_POLICY_UNAVAILABLE|Policy unavailable|Failed to fetch robots|beforeNavigation.*timeout/i,
     policy_changed:/Policy (?:format|changed)/,
     timeout:/timed out|timeout|ERR_TIMED_OUT/i,
     proxy_failure:/ERR_(?:TUNNEL|PROXY)|proxy (?:auth|error|connection|failure)|407 Proxy/i,

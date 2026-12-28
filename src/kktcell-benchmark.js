@@ -1,3 +1,4 @@
+import {createMobileSnapshotStore} from './mobile-snapshots.js';
 import {readCloudCatalog} from './catalog-cloud.js';
 import { ENGINE_VERSION, evaluateComparableProducts, parseKktAllowances } from './comparable-engine.js';
 import {withOfficialSourceTransport,transientSourceError} from './official-source-transport.js';
@@ -160,51 +161,116 @@ async function collectMobile(source,backup){
     const code=transientSourceError(error);
     if(!code||!backup)throw error;
     const evidence=await backup(source);
-    if(!evidence)throw error;
+    if(!evidence||evidence.url!==source.url||!evidence.observed_at)throw error;
     return {rows:parseCatalog(evidence.html,source),http_status:null,
       meta:{transport:'apify',direct_error:code,observed_at:evidence.observed_at}};
   }
 }
 
-// A concurrent warm-up, scheduled capture and user request share one read.
-// On failure cache briefly to avoid hammering the origin, never manufacture
-// scores from a prior or empty catalogue.
-export function createMobileCatalog({backup,now=Date.now}={}){
+const HOUR=3600000;
+function recent(value,now,limit){
+  const at=value instanceof Date?value.getTime():typeof value==='string'?Date.parse(value):NaN;
+  return at<=now&&now-at<limit;
+}
+function restoreSnapshot(snapshot,source,now){
+  if(!recent(snapshot?.observed_at,now,24*HOUR)||!snapshot.core_count||
+    snapshot.cards?.length!==snapshot.parsed_count)return null;
+  try{
+    const rows=parseCatalogCards(snapshot.cards,source);
+    if(rows.length!==snapshot.parsed_count||rows.filter(r=>r.is_core).length!==snapshot.core_count)return null;
+    return {...snapshot,observed_at:new Date(snapshot.observed_at).toISOString(),rows};
+  }catch{return null}
+}
+
+// Share one in-flight request. Retained evidence is presentation-only: never
+// append it to rows used by the matcher, history, alerts or daily reports.
+export function createMobileCatalog({backup,store,now=Date.now}={}){
   let cache,pending;
-  const baselines=new Map();
+  const memory=new Map();
+  async function previous(source,check={}){
+    const local=restoreSnapshot(memory.get(source.slug),source,now());
+    if(store){
+      try{
+        const record=await store.read(source.slug);
+        const saved=restoreSnapshot(record,source,now());
+        if(!saved&&recent(record?.observed_at,now(),24*HOUR))check.invalidAt=record.observed_at;
+        if(saved&&(!local||saved.observed_at>local.observed_at))return saved;
+      }catch{console.warn('[mobile-snapshot] read failed',source.slug)}
+    }
+    return local;
+  }
   async function load(){
     const results=await Promise.all(KKTCELL_SOURCES.map(async source=>{
       const started=now();
+      const check={};
+      let prior=await previous(source,check);
       try{
         const {rows,http_status,meta}=await collectMobile(source,backup);
+        const observed_at=meta.observed_at??new Date(now()).toISOString();
+        if(!recent(observed_at,now(),HOUR))throw new Error('Katalog gözlem zamanı geçersiz');
+        if(prior&&!recent(prior.observed_at,now(),24*HOUR))prior=null;
         const core=rows.filter(x=>x.is_core).length;
         if(!core)throw new Error('Katalogda geçerli ana tarife bulunamadı');
-        const prior=baselines.get(source.slug);
-        if(prior&&core<prior/2)throw new Error('Ana tarife sayısı yarıdan fazla düştü');
-        baselines.set(source.slug,core);
-        return {rows,status:{...source,...meta,ok:true,http_status,response_ms:now()-started,
+        if(prior&&Date.parse(observed_at)<Date.parse(prior.observed_at))throw new Error('Katalog gözlemi eski');
+        if(prior&&(core<prior.core_count/2||rows.length<prior.parsed_count/2))
+          throw new Error('Katalogdaki tarife sayısı yarıdan fazla düştü');
+        const snapshot={observed_at,parsed_count:rows.length,core_count:core,
+          cards:rows.map(({name,raw_text:raw,product_url:href})=>({name,raw,href}))};
+        if(store&&observed_at!==prior?.observed_at){
+          let saved;
+          try{saved=await store.save(source.slug,snapshot,check.invalidAt)}
+          catch{console.warn('[mobile-snapshot] write failed',source.slug)}
+          if(saved===false){
+            prior=await previous(source);
+            throw new Error('Katalog gözlemi güncel kayıtla uyuşmuyor');
+          }
+        }
+        memory.set(source.slug,snapshot);
+        return {rows,status:{...source,...meta,observed_at,ok:true,http_status,response_ms:now()-started,
           parsed_count:rows.length,core_count:core}};
       }catch(error){
-        return {rows:[],status:{...source,ok:false,response_ms:now()-started,
-          error:transientSourceError(error)||error.message,parsed_count:0,core_count:0}};
+        const status={...source,ok:false,response_ms:now()-started,
+          error:transientSourceError(error)||error.message,parsed_count:0,core_count:0};
+        return {rows:[],status,prior};
       }
     }));
+    const at=now(),retained_rows=[];
+    for(const result of results){
+      const {status}=result;
+      let prior=result.prior;
+      // Another source can take long enough for a cached cloud page to expire.
+      if(status.ok&&!recent(status.observed_at,at,HOUR)){
+        prior=restoreSnapshot(memory.get(status.slug),status,at);
+        result.rows=[];
+        Object.assign(status,{ok:false,error:'Katalog gözlem süresi doldu',parsed_count:0,core_count:0});
+        delete status.observed_at;
+      }
+      if(prior&&recent(prior.observed_at,at,24*HOUR)){
+        const {observed_at,parsed_count,core_count}=prior;
+        Object.assign(status,{transport:'retained',stale:true,observed_at,parsed_count,core_count});
+        retained_rows.push(...prior.rows.map(row=>({...row,stale:true,observed_at})));
+      }
+    }
     const sources=results.map(x=>x.status);
     const rows=results.flatMap(x=>x.rows);
     const error=sources.some(x=>!x.ok)?'One or more KKTCELL sources failed':null;
-    cache={at:now(),rows,sources,error};
+    cache={at,rows,retained_rows,sources,error};
     return cache;
   }
   return async function read(force=false){
     if(pending)return pending;
-    if(!force&&cache&&now()-cache.at<(cache.error?60000:CACHE_MS)&&
-       cache.sources.every(s=>!s.observed_at||now()-Date.parse(s.observed_at)<3600000))return cache;
+    const at=now();
+    if(!force&&cache&&at>=cache.at&&at-cache.at<(cache.error?60000:CACHE_MS)&&
+       cache.sources.every(s=>!s.observed_at||recent(s.observed_at,at,s.stale?24*HOUR:HOUR)))return cache;
     pending=load().finally(()=>{pending=null});
     return pending;
   };
 }
 
-export const getKktcellCatalog=createMobileCatalog({backup:readCloudCatalog});
+export let getKktcellCatalog=createMobileCatalog({backup:readCloudCatalog});
+export function configureMobileSnapshots(pool){
+  getKktcellCatalog=createMobileCatalog({backup:readCloudCatalog,store:createMobileSnapshotStore(pool)});
+}
 
 function pctGap(ours,theirs){if(ours==null||theirs==null||Number(theirs)===0)return null;return((Number(ours)-Number(theirs))/Number(theirs))*100}
 function competitivePositionScore(rows,segment){

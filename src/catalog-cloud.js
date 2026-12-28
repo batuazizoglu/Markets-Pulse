@@ -1,5 +1,5 @@
 import {setTimeout as delay} from 'node:timers/promises';
-import {catalogCreditAvailable, catalogRunSignals, startCatalogRun, getProviderRun, getProviderItems} from './ad-provider-client.js';
+import {catalogCreditAvailable, catalogRunSignals, startCatalogRun, getProviderRun, getCatalogItems, findCatalogRun} from './ad-provider-client.js';
 import {catalogActorInput} from './official-catalog-actor.js';
 import {createCatalogStore} from './catalog-reservations.js';
 import {detailPage,popularPage} from './local-chrome-pages.js';
@@ -32,25 +32,61 @@ export function createCloudReader({store,mobile,env=process.env,fetcher=fetch,no
   const sources=[...mobile,popularPage,detailPage];
   const options={env,fetcher,ceiling};
   let pending;
+  const codeOf=e=>/^PROVIDER_[A-Z_]+$/.test(e?.code)?e.code:'READ_FAILED';
+  // Apify can finish a run before its dataset counters have converged.
+  // Retry only transient reads, with the last attempt beyond the 5s window.
+  async function get(stage,read){
+    for(let i=0;;i++){
+      try{return await read()}catch(error){
+        const code=codeOf(error);
+        const retry=i<2&&['PROVIDER_RESPONSE_INVALID','PROVIDER_TIMEOUT','PROVIDER_CONNECTION_FAILED','PROVIDER_UNAVAILABLE'].includes(code);
+        log('[catalog-cloud]',JSON.stringify({stage,code,reason:error.reason,attempt:i+1,retry}));
+        if(!retry)throw error;
+        await wait(i===0?1250:4500);
+      }
+    }
+  }
   async function collect(){
     const body=catalogActorInput(sources.map(s=>s.url));
-    if(!await catalogCreditAvailable(options)){
-      log('[catalog-cloud] credits unavailable');
-      return {};
-    }
-    // Reserve BEFORE the single create request. Never repeat an ambiguous POST.
-    // An operator may target one previously confirmed failed hour. The DB
-    // enforces expiry, exclusivity and the original 24-slot daily cap.
     const hour=new Date(now()).toISOString().slice(0,13);
     const retry=env.MP_CATALOG_RETRY_HOUR===hour;
-    const id=await store.reserve(retry?{retryHour:hour}:undefined);
-    if(!id)return {};
-    log('[catalog-cloud]',JSON.stringify({reserved:true,retry,cap_usd:ceiling}));
-    const start=now();
-    let run=await startCatalogRun(body,options);
-    for(let i=0;i<34&&['READY','RUNNING'].includes(run.status);i++){
+    const existing=await store.current?.();
+    let id,start,run;
+    if(existing&&(!retry||existing.retry)){
+      if(existing.finished||!existing.startedAt)return {};
+      id=existing.id;
+      start=+new Date(existing.startedAt);
+      let runId=existing.runId;
+      if(!runId){
+        // A different replica may still be waiting for its POST acknowledgement.
+        if(now()-start<30000)return {};
+        runId=await get('reconcile',()=>findCatalogRun(body,start,options));
+        if(!runId||!await store.attach(id,runId))return {};
+      }
+      log('[catalog-cloud]',JSON.stringify({resumed:true}));
+      run=await get('resume',()=>getProviderRun(runId,options));
+    }else{
+      if(!await get('credit',()=>catalogCreditAvailable(options))){
+        log('[catalog-cloud] credits unavailable');
+        return {};
+      }
+      // Never cross an hour with a stale credit check or replay a POST.
+      if(new Date(now()).toISOString().slice(0,13)!==hour)return {};
+      id=await store.reserve(retry?{retryHour:hour}:undefined);
+      if(!id)return {};
+      log('[catalog-cloud]',JSON.stringify({reserved:true,retry,cap_usd:ceiling}));
+      start=now();
+      try{run=await startCatalogRun(body,options)}
+      catch(error){
+        log('[catalog-cloud]',JSON.stringify({stage:'start',code:codeOf(error),ambiguous:!!error.ambiguous}));
+        return {};
+      }
+      if(store.attach&&!await store.attach(id,run.id))return {};
+    }
+    const running=()=>['READY','RUNNING','TIMING-OUT','ABORTING'].includes(run.status);
+    for(let i=0;i<34&&running();i++){
       await wait(4000);
-      run=await getProviderRun(run.id,options);
+      run=await get('poll',()=>getProviderRun(run.id,options));
     }
     const cost=run.usageTotalUsd;
     const summary={status:run.status,usage_usd:cost,cap_usd:ceiling};
@@ -58,20 +94,26 @@ export function createCloudReader({store,mobile,env=process.env,fetcher=fetch,no
     if(!['SUCCEEDED','TIMED-OUT'].includes(run.status)||!run.defaultDatasetId||cost==null||cost>ceiling){
       summary.signals=await signals();
       log('[catalog-cloud]',JSON.stringify(summary));
+      if(!running()&&(!['SUCCEEDED','TIMED-OUT'].includes(run.status)||cost>ceiling))await store.finish?.(id,run.id);
       return {};
     }
-    const {items,total}=await getProviderItems(run.defaultDatasetId,{...options,limit:sources.length+1});
-    if(total!==items.length||total>sources.length){
-      log('[catalog-cloud]',JSON.stringify({...summary,invalid_count:true}));
+    let items;
+    try{
+      items=await get('dataset',async()=>{
+        const result=await getCatalogItems(run.defaultDatasetId,{...options,expected:sources.length});
+        if(!result.length)throw Object.assign(Error('empty'),{code:'PROVIDER_RESPONSE_INVALID',reason:'empty'});
+        return result;
+      });
+    }catch(error){
+      log('[catalog-cloud]',JSON.stringify({...summary,code:codeOf(error),signals:await signals()}));
       return {};
     }
-    // Timeout of an unrelated page must not invalidate an already-complete
-    // response. Per-page validation and the all-four history gate still apply.
     const pages=catalogEvidence(items,sources,start,now());
     const accepted=Object.keys(pages);
     if(accepted.length<sources.length)summary.signals=await signals();
-    log('[catalog-cloud]',JSON.stringify({...summary,items:total,accepted}));
-    if(accepted.length&&!await store.save(id,pages,cost))return {};
+    log('[catalog-cloud]',JSON.stringify({...summary,items:items.length,accepted}));
+    if(!accepted.length)await store.finish?.(id,run.id);
+    else if(!await store.save(id,pages,cost))return {};
     return pages;
   }
   return async function read(source){
@@ -79,8 +121,8 @@ export function createCloudReader({store,mobile,env=process.env,fetcher=fetch,no
     try{
       const cached=await store.read(source.slug);
       if(cached?.url===source.url&&validAge(cached,now()))return cached;
-      if(!pending)pending=collect().finally(()=>{pending=null});
-      const result=(await pending)[source.slug];
+      if(!pending)pending=collect().catch(error=>{log('[catalog-cloud]',codeOf(error));return {}}).finally(()=>{pending=null});
+      const result=(await pending)[source.slug]??await store.read(source.slug);
       return result?.url===source.url&&validAge(result,now())?result:null;
     }catch(error){
       const code=/^PROVIDER_[A-Z_]+$/.test(error?.code)?error.code:'READ_FAILED';
@@ -90,9 +132,16 @@ export function createCloudReader({store,mobile,env=process.env,fetcher=fetch,no
   };
 }
 
-let reader;
+let reader,cloudStore;
 export function configureCatalogCloud(pool,mobile){
-  if(process.env.MP_CATALOG_APIFY==='true'&&process.env.RAILWAY_ENVIRONMENT_NAME==='production')
-    reader=createCloudReader({store:createCatalogStore(pool),mobile});
+  if(process.env.MP_CATALOG_APIFY==='true'&&process.env.RAILWAY_ENVIRONMENT_NAME==='production'){
+    cloudStore=createCatalogStore(pool);
+    reader=createCloudReader({store:cloudStore,mobile});
+  }
 }
 export const readCloudCatalog=source=>reader?.(source)??null;
+
+export async function catalogRecoveryPending(){
+  const slot=await cloudStore?.current();
+  return Boolean(slot?.startedAt&&!slot.finished);
+}

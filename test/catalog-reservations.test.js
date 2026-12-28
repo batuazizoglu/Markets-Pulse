@@ -127,3 +127,21 @@ test('a successful primary reservation never permits a retry', async t => {
   assert.equal(await store.reserve({retryHour:'2026-12-28T01'}),null);
   assert.deepEqual(await store.read('example'),page);
 });
+
+test('only the current reservation can resume, without reopening finished runs or a previous hour',async t=>{
+  const db=new PGlite();
+  t.after(()=>db.close());
+  const a=controlled(db),b=controlled(db);
+  const at='2026-12-28T13:05:12Z';
+  a.setTime(at);b.setTime(at);
+  assert.equal(await a.store.current(),null);
+  const id=await a.store.reserve();
+  assert.equal(await a.store.attach(id,'KnownRun'),true);
+  assert.equal(await b.store.attach(id,'OtherRun'),false);
+  assert.deepEqual(await b.store.current(),{id,startedAt:new Date(at),runId:'KnownRun',finished:false,retry:false});
+  await b.store.finish(id,'KnownRun');
+  assert.equal((await a.store.current()).finished,true);
+  assert.equal(await b.store.attach(id,'KnownRun'),false);
+  b.setTime('2026-12-28T14:00:00Z');
+  assert.equal(await b.store.current(),null);
+});

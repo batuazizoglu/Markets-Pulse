@@ -10,8 +10,9 @@ import {buildCompetitiveTrends} from './competitive-trends.js';
 import {competitiveWindow,loadCompetitiveChanges} from './competitive-changes.js';
 import {dailyComparisonRow} from './daily-comparison.js';
 import {requireOperationalAdmin,requireAdminForRefresh,reportStatusForUser} from './operational-access.js';
-import {configureCatalogCloud} from './catalog-cloud.js';
-import { KKTCELL_SOURCES, getKktcellCatalog, warmKktcellCatalog } from './kktcell-benchmark.js';
+import {createBenchmarkSnapshotStore} from './benchmark-snapshot.js';
+import {configureCatalogCloud,catalogRecoveryPending} from './catalog-cloud.js';
+import { configureMobileSnapshots, KKTCELL_SOURCES, getKktcellCatalog, warmKktcellCatalog } from './kktcell-benchmark.js';
 import { currentBenchmark } from './live-benchmark.js';
 import { ENGINE_VERSION } from './comparable-engine.js';
 import { persistBenchmarkHistory, buildBenchmarkHistoryPayload } from './benchmark-history.js';
@@ -64,7 +65,8 @@ const latestPackagesSql = `SELECT p.id,p.identity_base,p.current_name,p.first_se
   FROM products p JOIN sources s ON s.id=p.source_id
   LEFT JOIN LATERAL (SELECT * FROM product_versions v2 WHERE v2.product_id=p.id ORDER BY v2.captured_at DESC,v2.id DESC LIMIT 1) v ON TRUE`;
 
-async function buildCurrentBenchmark(force=false,{persist=true}={}){
+const benchmarkSnapshots=createBenchmarkSnapshotStore(pool);
+async function buildCurrentBenchmark(force=false,{persist=true,display=false}={}){
   const benchmark=await currentBenchmark(pool,{refresh:force});
   const sourcesHealthy=benchmark.kktcell_sources.length>0&&benchmark.kktcell_sources.every(s=>s.ok);
   let history_capture={persisted:false,reason:null};
@@ -73,7 +75,11 @@ async function buildCurrentBenchmark(force=false,{persist=true}={}){
     else if(!benchmark.total_matches) history_capture={persisted:false,reason:'No comparable SKU matches'};
     else history_capture=await persistBenchmarkHistory(pool,benchmark);
   }
-  return {...benchmark,history_capture};
+  if(history_capture.persisted)await benchmarkSnapshots.save(benchmark);
+  // Only the interactive view can request a dated, separate historical copy.
+  // Never send retained offers into live scoring, reports or history.
+  const last_verified=display&&!sourcesHealthy?await benchmarkSnapshots.read(benchmark):null;
+  return {...benchmark,history_capture,...(last_verified?{last_verified}:{})};
 }
 
 async function captureBenchmarkHistory(forceCatalog=false){
@@ -171,12 +177,13 @@ app.get('/api/home-internet/changes', async (req,res,next)=>{try{
 app.get('/api/kktcell-catalog',requireAdminForRefresh, async (req,res,next)=>{try{
   const force=req.query.refresh==='1';
   const catalog=await getKktcellCatalog(force);
-  res.json({generated_at:new Date(catalog.at).toISOString(),sources:catalog.sources,error:catalog.error,products:catalog.rows});
+  res.json({generated_at:new Date(catalog.at).toISOString(),sources:catalog.sources,error:catalog.error,products:catalog.rows,retained_products:catalog.retained_rows||[]});
 }catch(e){next(e)}});
 
 app.get('/api/benchmark',requireAdminForRefresh, async (req,res,next)=>{try{
   const force=req.query.refresh==='1';
-  res.json(await buildCurrentBenchmark(force,{persist:true}));
+  res.set('Cache-Control','private, no-store');
+  res.json(await buildCurrentBenchmark(force,{persist:true,display:true}));
 }catch(e){next(e)}});
 
 app.get('/api/benchmark-history', async (req,res,next)=>{try{
@@ -303,7 +310,10 @@ app.use((err,req,res,next)=>{console.error(err);res.status(500).json({error:err?
 
 const port=Number(process.env.PORT||3000);
 await initDb();
-if(productionScope())configureCatalogCloud(pool,KKTCELL_SOURCES);
+if(productionScope()){
+  configureCatalogCloud(pool,KKTCELL_SOURCES);
+  configureMobileSnapshots(pool);
+}
 await bootstrapInitialUsers(pool);
 app.listen(port,()=>console.log(`Markets Pulse / Telsim Watch listening on ${port}`));
 {
@@ -322,7 +332,11 @@ const timezone=process.env.TZ||'Asia/Famagusta';
 if (bthk.auto) cron.schedule('15 9 * * *',()=>bthk.check().catch(()=>console.warn('[bthk] günlük kontrol tamamlanamadı')),{timezone:'Asia/Famagusta'});
 const schedule=process.env.SCAN_CRON || '0 * * * *';
 cron.schedule(schedule,()=>scanGsmAndNotify('scheduled').catch(e=>console.error('scheduled scan failed',e)),{timezone});
-cron.schedule('5 * * * *',()=>captureBenchmarkHistory(false).catch(e=>console.error('benchmark history capture failed',e)),{timezone});
+cron.schedule('20,40 * * * *',async()=>{
+  try{if(await catalogRecoveryPending())await captureBenchmarkHistory(true)}
+  catch{console.warn('[catalog-cloud] recovery unavailable')}
+},{timezone});
+cron.schedule('5 * * * *',()=>captureBenchmarkHistory(true).catch(e=>console.error('benchmark history capture failed',e)),{timezone});
 cron.schedule(process.env.HOME_INTERNET_CRON||'12 * * * *',()=>scanHomeInternet(pool).catch(e=>console.error('home internet scan failed',e)),{timezone});
 cron.schedule(process.env.REPORT_DAILY_CRON||'0 8 * * *',()=>scheduledReportEmail('daily'),{timezone});
 cron.schedule(process.env.REPORT_WEEKLY_CRON||'15 8 * * 1',()=>scheduledReportEmail('weekly'),{timezone});

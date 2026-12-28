@@ -110,3 +110,69 @@ test('approved alternate host serves official cards and preserves canonical sour
   assert.ok(result.sources.every(s=>s.ok&&s.transport==='alternate'));
   assert.deepEqual(result.rows.map(row=>row.source_url),mobile.map(s=>s.url));
 });
+
+test('after restart reads the same run without new credit, reservation or POST, and waits out dataset lag',async()=>{
+  const delays=[],logs=[];
+  let poll=0,reads=0,saved;
+  const store={read:async()=>null,current:async()=>({runId:'KnownRun',startedAt:observed_at,id:'98'}),
+    save:async(id,pages)=>{assert.equal(id,'98');saved=pages;return true}};
+  const fetcher=async(url,{method})=>{
+    assert.equal(method,'GET');
+    if(url.endsWith('/actor-runs/KnownRun')){
+      if(!poll++)return new Response('bad upstream '+env.APIFY_TOKEN);
+      return Response.json({data:{id:'KnownRun',status:'SUCCEEDED',usageTotalUsd:0.012,defaultDatasetId:'OutputDataset'}});
+    }
+    assert.ok(url.includes('/datasets/OutputDataset/items?'));
+    assert.equal(new URL(url).searchParams.get('clean'),'false');
+    return Response.json(items,{headers:{'x-apify-pagination-total':String(++reads<3?0:6),
+      'x-apify-pagination-count':'6','x-apify-pagination-offset':'0'}});
+  };
+  const read=createCloudReader({store,mobile,env,fetcher,wait:async ms=>delays.push(ms),now:()=>now,log:(...l)=>logs.push(l)});
+  const results=await Promise.all(mobile.map(read));
+  assert.equal(results.filter(Boolean).length,4);
+  assert.equal(Object.keys(saved).length,6);
+  assert.deepEqual(delays,[1250,1250,4500]);
+  assert.match(JSON.stringify(logs),/pagination_total/);
+  assert.doesNotMatch(JSON.stringify(logs),/fake-test-key|KnownRun|OutputDataset|upstream/);
+});
+
+test('missing pagination requires independently verified dataset identity and cardinality',async()=>{
+  const {getCatalogItems}=await import('../src/ad-provider-client.js');
+  const get=(data,rows=items)=>getCatalogItems('OutputDataset',{env,expected:6,fetcher:async url=>
+    Response.json(url.endsWith('/OutputDataset')?{data}:rows)});
+  assert.deepEqual(await get({id:'OutputDataset',itemCount:6}),items);
+  for(const data of [{id:'OtherDataset',itemCount:6},{id:'OutputDataset',itemCount:5},{}])
+    await assert.rejects(get(data),/RESPONSE_INVALID/);
+  await assert.rejects(get({id:'OutputDataset',itemCount:7},[...items,items[0]]),/RESPONSE_INVALID/);
+});
+
+test('a known run is attached before polling and denial is not retried',async()=>{
+  const order=[];
+  const store={read:async()=>null,reserve:async()=>{order.push('reserve');return '1'},
+    attach:async(id,run)=>{order.push([id,run]);return true}};
+  const fetcher=async(url,{method})=>{
+    if(url.endsWith('/me'))return Response.json({data:{plan:{monthlyUsageCreditsUsd:2}}});
+    if(url.endsWith('/limits'))return Response.json({data:{current:{monthlyUsageUsd:1},limits:{maxMonthlyUsageUsd:3}}});
+    order.push(method);
+    if(method==='POST')return Response.json({data:{id:'KnownRun',status:'RUNNING'}});
+    return new Response('denied',{status:403});
+  };
+  const read=createCloudReader({store,mobile,env,fetcher,wait:async()=>{},now:()=>now,log:()=>{}});
+  assert.equal(await read(mobile[0]),null);
+  assert.deepEqual(order,['reserve','POST',['1','KnownRun'],'GET']);
+});
+
+test('uncertain create reconciles only unique in-window runs with the exact input and no new starts',async()=>{
+  const {catalogActorInput}=await import('../src/official-catalog-actor.js');
+  const {findCatalogRun}=await import('../src/ad-provider-client.js');
+  const body=catalogActorInput(items.map(x=>x.url));
+  const run={id:'KnownRun',status:'RUNNING',startedAt:observed_at,defaultKeyValueStoreId:'KeyValueStore'};
+  const find=(input,runs=[run])=>findCatalogRun(body,now,{env,fetcher:async(url,{method})=>{
+    assert.equal(method,'GET');
+    return Response.json(url.endsWith('/records/INPUT')?input:{data:{items:runs,total:runs.length,count:runs.length,offset:0}});
+  }});
+  assert.equal(await find(body),'KnownRun');
+  assert.equal(await find({...body,pageFunction:'changed'}),null);
+  assert.equal(await find(body,[run,run]),null);
+  assert.equal(await find(body,[{...run,startedAt:new Date(now-30000).toISOString()}]),null);
+});

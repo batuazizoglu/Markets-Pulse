@@ -8,7 +8,7 @@ const allowed=new Set([
 ]);
 
 // Both functions run on the scraper, independently of this module.
-async function beforeNavigation({page,request}){
+async function beforeNavigation({page,request,log}){
   const dynamic=request.url==='https://www.lifecelldigital.com/paketler/superbox-5g-evinde';
   if(!dynamic&&!/^https:\/\/www\.kktcell\.com\/(?:faturali|faturasiz|gnc|platinum|superbox-nedir)$/.test(request.url))
     throw new Error('Unapproved catalogue');
@@ -19,6 +19,10 @@ async function beforeNavigation({page,request}){
   await page.setJavaScriptEnabled(false);
   await page.setBypassServiceWorker(true);
   await page.setRequestInterception(true);
+  page.on('requestfailed',req=>{
+    if(destination===request.url&&req.isNavigationRequest()&&req.frame()===page.mainFrame())
+      log?.warning?.('CATALOG_NAVIGATION_FAILED');
+  });
   page.on('request',req=>{
     if(req.isInterceptResolutionHandled())return;
     let permit=false;
@@ -37,17 +41,23 @@ async function beforeNavigation({page,request}){
   // Check over the same browser transport as the catalogue instead. Only
   // the two reviewed wildcard policies are supported. Fail closed on change.
   async function checkPolicy(){
-    const res=await page.goto(policyUrl,{waitUntil:'domcontentloaded',timeout:8500});
-    if(res?.status()!==200||res.url()!==policyUrl)throw Error('Policy unavailable');
-    const body=await res.text();
-    if(!body||body.length>32768)throw Error('Policy unavailable');
+    let res,body;
+    try{
+      res=await page.goto(policyUrl,{waitUntil:'domcontentloaded',timeout:5500});
+    }catch(error){
+      const transient=error?.name==='TimeoutError'||/^net::ERR_(?:CONNECTION_TIMED_OUT|TIMED_OUT|CONNECTION_RESET)\b/.test(error?.message);
+      throw Error(transient?'CATALOG_POLICY_TIMEOUT':'CATALOG_POLICY_UNAVAILABLE');
+    }
+    if(res?.status()!==200||res.url()!==policyUrl)throw Error('CATALOG_POLICY_UNAVAILABLE');
+    try{body=await res.text()}catch{throw Error('CATALOG_POLICY_UNAVAILABLE')}
+    if(!body||body.length>32768)throw Error('CATALOG_POLICY_UNAVAILABLE');
     const rules=[];
     let active=false,groups=0;
     for(const raw of body.split(/\r?\n/)){
       const line=raw.split('#')[0].trim();
       if(!line)continue;
       const parts=line.match(/^([\w-]+)\s*:\s*(.*)$/);
-      if(!parts)throw Error('Policy format');
+      if(!parts)throw Error('CATALOG_POLICY_UNAVAILABLE: Policy format');
       const [,key,value]=parts;
       if(key.toLowerCase()==='user-agent'){
         active=value==='*';
@@ -56,11 +66,22 @@ async function beforeNavigation({page,request}){
     }
     const approved=dynamic?['allow:/','disallow:/admin','disallow:/nimbus-api','disallow:/api']:
       ['allow:/','disallow:/hesabim/','disallow:/Account/'];
-    if(groups!==1||JSON.stringify(rules)!==JSON.stringify(approved))throw Error('Policy changed');
+    if(groups!==1||JSON.stringify(rules)!==JSON.stringify(approved))throw Error('CATALOG_POLICY_UNAVAILABLE: Policy changed');
   }
+  // Share the verdict, including one bounded recovery for a transient network
+  // failure. Prefer an already waiting page. Never retry a denial or bad policy.
   const policies=beforeNavigation.policies??=new Map();
-  if(!policies.has(origin))policies.set(origin,checkPolicy());
-  await policies.get(origin);
+  let gate=policies.get(origin);
+  if(!gate){
+    gate={};
+    policies.set(origin,gate);
+    gate.ready=checkPolicy().catch(error=>{
+      if(error.message!=='CATALOG_POLICY_TIMEOUT')throw error;
+      log?.warning?.('CATALOG_POLICY_TIMEOUT');
+      return (gate.standby??checkPolicy)();
+    }).finally(()=>{gate.standby=null});
+  }else if(gate.standby===undefined)gate.standby=checkPolicy;
+  await gate.ready;
   destination=request.url;
   if(dynamic)await page.setJavaScriptEnabled(true);
 }
@@ -68,12 +89,17 @@ async function beforeNavigation({page,request}){
 async function pageFunction({page,request,response}){
   const url=request.url;
   const status=typeof response?.status==='function'?response.status():response?.statusCode??response?.status;
-  if(status!==200||page.url()!==url||(request.loadedUrl&&request.loadedUrl!==url))throw new Error('Unverified catalogue response');
+  if(status!==200||page.url()!==url||(request.loadedUrl&&request.loadedUrl!==url))throw new Error('CATALOG_NAVIGATION_FAILED: Unverified catalogue response');
   let result;
   if(url==='https://www.lifecelldigital.com/paketler/superbox-5g-evinde'){
-    await page.waitForFunction(()=>[...document.querySelectorAll('.package-card,[data-package-card],.package-row,.tariff-card,.home-internet-card')]
-      .filter(el=>/\d\s*Mbps/i.test(el.innerText)&&/\d\s*TL/i.test(el.innerText)&&/\d\s*Ay/i.test(el.innerText)).length>=4,
-      {timeout:12000});
+    try{
+      await page.waitForFunction(()=>[...document.querySelectorAll('.package-card,[data-package-card],.package-row,.tariff-card,.home-internet-card')]
+        .filter(el=>/\d\s*Mbps/i.test(el.innerText)&&/\d\s*TL/i.test(el.innerText)&&/\d\s*Ay/i.test(el.innerText)).length>=4,
+        {timeout:12000});
+    }catch(error){
+      if(error?.name==='TimeoutError')throw Error('CATALOG_RENDER_TIMEOUT');
+      throw error;
+    }
     const variants=await page.evaluate(()=>{
       const clean=el=>(el?.innerText||'').replace(/\s+/g,' ').trim();
       const selector='.package-card,[data-package-card],.package-row,.tariff-card,.home-internet-card';
@@ -147,7 +173,7 @@ async function pageFunction({page,request,response}){
     },category);
     result={html};
   }
-  if(page.url()!==url)throw new Error('Catalogue URL changed');
+  if(page.url()!==url)throw new Error('CATALOG_NAVIGATION_FAILED: Catalogue URL changed');
   return {url,observed_at:new Date().toISOString(),...result};
 }
 
@@ -157,10 +183,10 @@ export function catalogActorInput(urls){
   return {
     startUrls:urls.map(url=>({url})),linkSelector:'',clickableElementsSelector:'',
     maxPagesPerCrawl:urls.length,maxResultsPerCrawl:urls.length,maxRequestRetries:0,maxConcurrency:3,
-    maxScrollHeightPixels:0,waitUntil:['domcontentloaded'],pageLoadTimeoutSecs:13,pageFunctionTimeoutSecs:18,
+    maxScrollHeightPixels:0,waitUntil:['domcontentloaded'],pageLoadTimeoutSecs:11,pageFunctionTimeoutSecs:18,
     downloadMedia:false,downloadCss:false,ignoreSslErrors:false,ignoreCorsAndCsp:false,
     respectRobotsTxtFile:false,debugLog:false,browserLog:false,
-    proxyRotation:'UNTIL_FAILURE',
+    proxyRotation:'RECOMMENDED',
     proxyConfiguration:{useApifyProxy:true,apifyProxyGroups:['RESIDENTIAL'],apifyProxyCountry:'TR'},
     preNavigationHooks:'['+beforeNavigation.toString()+']',pageFunction:pageFunction.toString()
   };
