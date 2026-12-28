@@ -202,7 +202,8 @@ function comparisonFor(move,ctx,start,end){
   return comparisonResult(a,b,`${clean(a.technology)}, ${quota}, ${numeric(a.duration_months)!==null?number(a.duration_months)+' ay':number(a.duration_days)+' gün'}${speed}. Efektif aylık bedel; kurulum ve ek koşullar kaynakta.`,'Efektif aylık bedel');
 }
 
-function coverageFor(ctx,start,end){
+export function dailyCoverage(ctx){
+  const start=time(ctx.period_start),end=time(ctx.period_end);
   const homeSources=rows=>{
     const active=list(rows).filter(x=>x.enabled!==false&&!x.retired&&x.status!=='archived');
     const canonical=new Set(active.filter(x=>!x.catalog_source).map(x=>x.slug));
@@ -224,7 +225,7 @@ function coverageFor(ctx,start,end){
       else {
         failed++;
         // Use catalogue labels only. Provider diagnostics and request URLs
-        // do not belong in the email distributed to report subscribers.
+        // do not belong in the report distributed to subscribers.
         const title=clean(domain==='ads'?row.brand:row.name||row.provider,64);
         if(title)missing.push(title);
       }
@@ -378,15 +379,15 @@ export function buildDailyBrief(ctx={}){
     if(comparison)move.comparison=comparison;
     else if(!move.owned&&move.kind!=='removed')move.comparison_note='Aynı koşullarda doğrulanmış Turkcell karşılığı bulunamadı; fiyat farkı hesaplanmadı.';
   }
-  const adsAll=adItems(ctx,start,end),ads=adsAll.slice(0,3),coverage=coverageFor(ctx,start,end),expiring=expiringItems(ctx,start,end);
+  const adsAll=adItems(ctx,start,end),ads=adsAll.slice(0,3),coverage=dailyCoverage(ctx),expiring=expiringItems(ctx,start,end);
   const adHighlights=adsAll.map(ad=>({...ad,domain:ad.domain,label:labelFor(ad.domain)+' · Reklam',changes:[{label:'Reklam teklifi',before:'—',after:ad.offer||ad.summary}],kind:'ad'}));
   const highlights=[...moves,...adHighlights].sort(rank).slice(0,3).map(({_rows,...item})=>item);
   const observations=periodAdRows(ctx,start,end),statusUpdates=observations.filter(x=>x.analysis_json?.ad_status==='inactive').length;
   const unverified=observations.filter(x=>x.analysis_json?.ad_status!=='inactive'&&(x.analysis_json?.category==='review'||x.analysis_json?.review_required===true||!clean(x.analysis_json?.title)||!clean(x.analysis_json?.brand))).length;
   const quiet=!observedMoves.length&&!observations.length&&!expiring.length&&coverage.state==='complete';
   const counts={moves:moves.length,reobserved:reobserved.length,package_observations:observedMoves.reduce((sum,item)=>sum+item.observation_count,0),fields:moves.reduce((sum,item)=>sum+item._rows.length,0),ads:adsAll.length,observed_ads:observations.length,unverified_ads:unverified,status_updates:statusUpdates,expiring:expiring.length};
-  const headline=highlights.length?`${highlights[0].brand}: ${highlights[0].title}${highlights[0].impact?' · '+highlights[0].impact.short:''}`:expiring.length?`${expiring.length} kampanyanın bitişi yaklaşıyor`:unverified?'Yeni reklam kaydı var; teklif koşulları henüz doğrulanamadı':statusUpdates?'Reklam yayın durumunda güncelleme var':reobserved.length?'İzlenen paketler aynı koşullarla yeniden görüldü':quiet?'Bugün yeni paket veya reklam değişikliği yok':'Güncel kontrol kapsamı tamamlanamadı';
-  let summary=highlights.length?[counts.moves?`${counts.moves} pakette gelişme`:null,counts.ads?`${counts.ads} yeni veya güncellenen reklam kampanyası`:null].filter(Boolean).join(' ve ')+' kaydedildi.':expiring.length?`Önümüzdeki 72 saatte ${expiring.length} doğrulanmış kampanya bitişi var. Yeni doğrulanmış paket veya reklam teklifi kaydedilmedi.`:unverified?`${unverified} reklam kaydının teklif koşulları henüz doğrulanamadı; bu kayıtlar doğrulanmış teklif olarak özetlenmedi.`:statusUpdates?`${statusUpdates} reklam artık aktif görünmüyor. Yeni doğrulanmış teklif kaydedilmedi.`:reobserved.length?`${reobserved.length} paket daha önce kaydedilen aynı koşullarla yeniden görüldü; yeni teklif olarak sayılmadı.`:quiet?'İzlenen kaynaklarda bu döneme ait yeni paket değişikliği veya reklam teklifi kaydedilmedi.':'Güncel kayıtlarda yeni gelişme yok; eksik kaynak kontrolleri nedeniyle piyasanın değişmediği sonucuna varılamaz.';
+  const headline=highlights.length?`${highlights[0].brand}: ${highlights[0].title}${highlights[0].impact?' · '+highlights[0].impact.short:''}`:expiring.length?`${expiring.length} kampanyanın bitişi yaklaşıyor`:unverified?'Yeni reklam kaydı var; teklif koşulları henüz doğrulanamadı':statusUpdates?'Reklam yayın durumunda güncelleme var':reobserved.length?'İzlenen paketler aynı koşullarla yeniden görüldü':quiet?'Bugün yeni paket veya reklam değişikliği yok':'Günün pazar görünümü';
+  let summary=highlights.length?[counts.moves?`${counts.moves} pakette gelişme`:null,counts.ads?`${counts.ads} yeni veya güncellenen reklam kampanyası`:null].filter(Boolean).join(' ve ')+' kaydedildi.':expiring.length?`Önümüzdeki 72 saatte ${expiring.length} doğrulanmış kampanya bitişi var. Yeni doğrulanmış paket veya reklam teklifi kaydedilmedi.`:unverified?`${unverified} reklam kaydının teklif koşulları henüz doğrulanamadı; bu kayıtlar doğrulanmış teklif olarak özetlenmedi.`:statusUpdates?`${statusUpdates} reklam artık aktif görünmüyor. Yeni doğrulanmış teklif kaydedilmedi.`:reobserved.length?`${reobserved.length} paket daha önce kaydedilen aynı koşullarla yeniden görüldü; yeni teklif olarak sayılmadı.`:quiet?'İzlenen kaynaklarda bu döneme ait yeni paket değişikliği veya reklam teklifi kaydedilmedi.':'Dönemin özetini ve incelenen kaynakları ekteki PDF raporunda bulabilirsiniz.';
   const observation_note=reobserved.length?`${reobserved.length} paket aynı kayıtlı koşullarla yeniden görüldü; bu gözlemler yeni teklif olarak sayılmadı. Kaynak geçmişindeki kayıtlar korunuyor.`:null;
   if((highlights.length||expiring.length)&&unverified)summary+=` Ayrıca ${unverified} reklam kaydının teklif koşulları henüz doğrulanamadı.`;
   if((highlights.length||expiring.length||unverified)&&statusUpdates)summary+=` ${statusUpdates} reklam artık aktif görünmüyor.`;
@@ -400,6 +401,6 @@ export function buildDailyBrief(ctx={}){
 export function dailyBriefSubject(ctx,brief=buildDailyBrief(ctx)){
   const date=new Intl.DateTimeFormat('tr-TR',{timeZone:'Asia/Famagusta',day:'2-digit',month:'2-digit'}).format(new Date(brief.period_end));
   const top=brief.highlights[0];
-  const topic=top?`${top.brand}: ${top.impact?top.impact.short:top.flags.includes('Fiyat aynı, teklif değişti')?'fiyat aynı, teklif değişti':top.kind==='added'?'ilk kez görülen paket':top.kind==='returned'?'yeniden görülen paket':top.kind==='removed'?'paket son kontrolde görünmüyor':top.kind==='ad'?'reklam teklifi':top.changes[0]?.label||'paket değişikliği'} · ${top.title}`:brief.expiring.length?`${brief.expiring.length} kampanyanın bitişi yaklaşıyor`:brief.counts.unverified_ads?'Yeni reklamların teklif koşulları teyit bekliyor':brief.counts.status_updates?'Reklam yayın durumu güncellendi':brief.counts.reobserved?'Aynı koşullarla yeniden görülen paketler':brief.quiet?'Yeni değişiklik yok':'Kaynak kontrolleri eksik';
+  const topic=top?`${top.brand}: ${top.impact?top.impact.short:top.flags.includes('Fiyat aynı, teklif değişti')?'fiyat aynı, teklif değişti':top.kind==='added'?'ilk kez görülen paket':top.kind==='returned'?'yeniden görülen paket':top.kind==='removed'?'paket son kontrolde görünmüyor':top.kind==='ad'?'reklam teklifi':top.changes[0]?.label||'paket değişikliği'} · ${top.title}`:brief.expiring.length?`${brief.expiring.length} kampanyanın bitişi yaklaşıyor`:brief.counts.unverified_ads?'Yeni reklamların teklif koşulları teyit bekliyor':brief.counts.status_updates?'Reklam yayın durumu güncellendi':brief.counts.reobserved?'Aynı koşullarla yeniden görülen paketler':brief.quiet?'Yeni değişiklik yok':'Günlük Yönetici Özeti';
   return `Markets Pulse | ${date} | ${clean(topic,125)}`;
 }

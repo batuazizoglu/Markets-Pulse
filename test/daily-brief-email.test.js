@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {load} from 'cheerio';
+import {dailyBriefSubject} from '../src/daily-brief.js';
+import {renderReportHtml} from '../src/report-render.js';
 import {dailyBriefEmailHtml,dailyBriefPlainText} from '../src/daily-brief-email.js';
 
 const start='2026-10-05T05:00:00.000Z',end='2026-10-06T05:00:00.000Z',at='2026-10-06T03:00:00.000Z';
@@ -30,10 +32,13 @@ test('daily email distinguishes verified quiet day from incomplete checks, with 
   const limited=context();limited.sources[0].last_status='blocked';
   const limitedHtml=dailyBriefEmailHtml(limited),limitedDom=load(limitedHtml),limitedText=dailyBriefPlainText(limited);
   assert.equal(limitedDom('.brief-quiet').length,0);
-  assert.match(limitedDom('.brief-coverage').text(),/kontrol eksik/);
-  assert.match(limitedText,/piyasanın değişmediği sonucuna varılamaz/);
-  assert.doesNotMatch(limitedText,/güncel kontrolleri tamamlandı/);
-  assert.ok(limitedHtml.indexOf('class="brief-coverage"')<limitedHtml.indexOf('<h1'));
+  assert.equal(limitedDom('.brief-coverage').length,0);
+  for(const part of [limitedHtml,limitedText,dailyBriefSubject(limited)]){
+    assert.doesNotMatch(part,/güncel kontrolleri tamamlandı|eksik|sonucuna varılamaz|yeni değişiklik yok|kontrol kapsamı/i);
+  }
+  assert.match(limitedDom('.brief-preheader').text(),/PDF raporunda/);
+  assert.match(limitedText,/PDF raporunda/);
+  assert.match(dailyBriefSubject(limited),/Günlük Yönetici Özeti/);
 });
 
 test('daily decision cards group package changes and preserve comparable billing periods, sources and suggested actions',()=>{
@@ -171,7 +176,7 @@ test('proved unchanged reappearances are explained without new-offer cards or a 
   assert.doesNotMatch(text,/alan değişikliği|0 pakette|0 yeni/);
 });
 
-test('both daily email formats identify affected catalogues without exposing raw errors, retired sources or shared aliases',()=>{
+test('only the daily PDF identifies affected catalogues and excludes raw errors, retired sources and aliases',()=>{
   const ctx=context();
   Object.assign(ctx.sources[0],{name:'Diğer Faturalı Tarifeler',last_status:'error',last_error:'secret-technical-error'});
   ctx.daily_home.fixed.sources=[{slug:'one',name:'Nethouse',status:'error',captured_at:at},
@@ -180,12 +185,49 @@ test('both daily email formats identify affected catalogues without exposing raw
   ctx.ad_report_data={status:'partial',coverage:[
     {brand:'KKTCELL',status:'partial',checked_at:at,note:'secret-technical-error'},
     {brand:'Telsim',status:'ok',checked_at:at}],rows:[]};
+  ctx.changes=[change()];
   const html=dailyBriefEmailHtml(ctx),text=dailyBriefPlainText(ctx);
-  for(const body of [load(html)('.brief-coverage').text(),text]){
-    assert.match(body,/GSM \(0\/1\).*Diğer Faturalı Tarifeler/);
-    assert.match(body,/Ev İnterneti \(1\/2\).*Nethouse/);
-    assert.match(body,/Reklam Radarı \(1\/2\).*KKTCELL/);
-    assert.match(body,/Reklam yok sonucuna varılamaz/);
-    assert.doesNotMatch(body,/secret-technical-error|Alias|Retired|Healthy/);
+  for(const part of [html,text,dailyBriefSubject(ctx)]){
+    assert.doesNotMatch(part,/kontrol eksik|yalnızca doğrulanan|kontrol tamamlanamadı|sonucuna varılamaz|Nethouse|Diğer Faturalı Tarifeler|secret-technical-error/);
+    assert.match(part,/Numaranı Taşı 50 GB/);
   }
+  const pdf=load(renderReportHtml({...ctx,type:'daily',generated_at:end}));
+  const note=pdf('.daily-coverage');
+  assert.doesNotMatch(pdf('body').text(),/sabit internet tarafında anlamlı değişiklik yok/);
+  assert.match(pdf('body').text(),/Superbox \/ Red Box tarafında anlamlı değişiklik yok/);
+  assert.equal(note.length,1);
+  assert.equal(note.prev('h2').text(),'Kaynak Sağlığı');
+  assert.equal(note.find('li').length,3);
+  assert.match(note.text(),/Bazı kaynaklarda güncel kontrol eksik/);
+  assert.match(note.text(),/GSM \(0\/1\).*Diğer Faturalı Tarifeler/);
+  assert.match(note.text(),/Ev İnterneti \(1\/2\).*Nethouse/);
+  assert.match(note.text(),/Reklam Radarı \(1\/2\).*KKTCELL/);
+  assert.match(note.text(),/Reklam yok sonucuna varılamaz/);
+  assert.doesNotMatch(note.text(),/secret-technical-error|Alias|Retired|Healthy|Superbox/);
+});
+
+test('daily PDF lists current counts and escaped source names only for incomplete checks',()=>{
+  const ctx={...context(),type:'daily',generated_at:end};
+  const note=()=>load(renderReportHtml(ctx))('.daily-coverage');
+  assert.equal(note().length,0);
+  const rows=(good,missing)=>[
+    ...Array.from({length:good},(_,i)=>({slug:'ok-'+i,status:'ok',captured_at:at})),
+    ...missing.map((name,i)=>({slug:'failed-'+i,name,brand:name,status:'error',captured_at:at}))
+  ];
+  ctx.daily_home.fixed.sources=rows(37,['Lifecell Digital Ev İnterneti','Extend WDSL','Extend FiberNET','Extend • VDSL','Extend • Game Pack','Extend • ADSL','Extend • WDSL']);
+  ctx.daily_home.fwa.sources=rows(1,['Kuzey Kıbrıs Turkcell Superbox','Lifecell Superbox 5G Evinde']);
+  ctx.ad_report_data.coverage=rows(8,['Telsim']);
+  const partial=note();
+  assert.match(partial.text(),/Ev İnterneti \(37\/44\) · 7 kaynakta kontrol tamamlanamadı .*Extend • WDSL/);
+  assert.match(partial.text(),/Superbox \/ Red Box \(1\/3\) · 2 kaynakta kontrol tamamlanamadı .*Lifecell Superbox 5G Evinde/);
+  assert.match(partial.text(),/Reklam Radarı \(8\/9\) · 1 kaynakta kontrol tamamlanamadı \(Telsim\)/);
+  ctx.ad_report_data.coverage=rows(0,['<img src=x onerror=unsafe()>']);
+  assert.equal(note().find('img').length,0);
+  assert.match(note().text(),/<img src=x onerror=unsafe\(\)>/);
+  ctx.type='weekly';
+  assert.equal(note().length,0);
+  const unknown={period_start:start,period_end:end,type:'daily',generated_at:end};
+  assert.match(load(renderReportHtml(unknown))('.daily-coverage').text(),/Güncel görünüm henüz doğrulanamadı/);
+  for(const part of [dailyBriefEmailHtml(unknown),dailyBriefPlainText(unknown),dailyBriefSubject(unknown)])
+    assert.doesNotMatch(part,/doğrulanamadı|eksik|sonucuna varılamaz|değişiklik yok/i);
 });

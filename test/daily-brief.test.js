@@ -86,7 +86,7 @@ test('home comparisons require known equal technology, quota and period, fresh p
 test('quiet days require fresh successful checks in every domain; stale, partial and failed scopes remain explicit',()=>{
   const ctx=context();let brief=buildDailyBrief(ctx);assert.equal(brief.quiet,true);assert.equal(brief.coverage.state,'complete');assert.match(dailyBriefSubject(ctx,brief),/Yeni değişiklik yok/);
   ctx.sources.push({enabled:false,last_status:'error'});assert.equal(buildDailyBrief(ctx).quiet,true);
-  ctx.daily_home.fixed.sources[0].status='blocked';brief=buildDailyBrief(ctx);assert.equal(brief.quiet,false);assert.equal(brief.coverage.state,'partial');assert.match(brief.summary,/sonucuna varılamaz/);assert.match(brief.coverage.domains.find(x=>x.domain==='fixed').message,/tamamlanamadı/);
+  ctx.daily_home.fixed.sources[0].status='blocked';brief=buildDailyBrief(ctx);assert.equal(brief.quiet,false);assert.equal(brief.coverage.state,'partial');assert.match(brief.coverage.message,/sonucuna varılamaz/);assert.match(brief.summary,/PDF raporunda/);assert.match(brief.coverage.domains.find(x=>x.domain==='fixed').message,/tamamlanamadı/);
   ctx.daily_home.fixed.sources[0].status='ok';ctx.sources[0].last_checked_at='2026-10-04T05:00:00Z';assert.equal(buildDailyBrief(ctx).quiet,false);
   ctx.sources[0].last_checked_at=at;ctx.ad_report_data.status='partial';assert.equal(buildDailyBrief(ctx).quiet,false);
   ctx.ad_report_data.status='ok';ctx.ad_report_data.last_error='latest attempt failed';assert.equal(buildDailyBrief(ctx).quiet,false);
